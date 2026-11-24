@@ -1,14 +1,34 @@
-# inkling2
+**English** | [简体中文](README_zh.md)
 
-A [Gufo](https://github.com/gufo-org/gufo) model extension that runs Inkling 2 Mini
-(Thinking Machines, 26B mixture-of-experts, 3 loop passes) on AMD Strix Halo (gfx1151, ROCm/HIP).
-It provides text generation, tool calls, reasoning control, image input (`--mmproj`), prefix caching
-with RAM and disk checkpoints, and several concurrent sessions, all through `gufo serve`.
+# inkling2 (`strix-halo` / `v0.2.0`)
 
-Status: version 0.1.2, development builds only. It was developed and measured on one machine class,
-a Ryzen AI MAX+ 395 (gfx1151, 128 GiB), against Gufo v0.35.0 (`0260e11`), extension API 0.3.x. Nothing
-here has been tested on other GPUs or other Gufo versions. The dev logs behind every number below are in
-[docs/dev/](docs/dev/) and in the kernel lab notes ([lab/RESULTS.md](lab/RESULTS.md)).
+A high-performance fork of [headbouyJB/inkling2-gufo](https://github.com/headbouyJB/inkling2-gufo) for
+[Gufo](https://github.com/gufo-org/gufo), running **Inkling 2 Mini** (Thinking Machines, 26B looped MoE,
+3 loop passes) on **AMD Strix Halo (`gfx1151`, ROCm/HIP)**. It preserves upstream text generation,
+tool calls, reasoning control, vision (`--mmproj`), prefix caching, and batched serving, while adding
+native **DSpark GPU beam-tree speculative decoding**, zero-spill decode/prefill kernels, and
+decay-free **`2,109 tok/s` 32K long-context prefill**.
+
+Status: version `0.2.0` (`Gufo v0.35.0` / extension API `0.3.20`+, tested on Ryzen AI MAX+ 395 `gfx1151`, 128 GiB UMA).
+See [docs/dev/v020_strix_halo_dspark_prefill.md](docs/dev/v020_strix_halo_dspark_prefill.md) for the `v0.2.0` engineering report and
+[docs/dev/](docs/dev/) + [lab/RESULTS.md](lab/RESULTS.md) for upstream `0.1.x` logs.
+
+## Highlights in `0.2.0`
+
+> Measured on Ryzen AI MAX+ 395 (`gfx1151`, `UD-Q4_K_XL` + `dspark-Inkling-2-Mini-Q8_0.gguf`, `temperature=0, seed=42`, `enable_thinking=false`, `--cache-ram-bytes off`, zero tuning env vars, `ev_delta_ms = 0`):
+
+| Metric | Upstream `0.1.2` (no DSpark) | `v0.2.0` Lossless (`LOSSY=0`) | **`v0.2.0` Default (`+ DSpark`)** | Gain vs `0.1.2` |
+| --- | ---: | ---: | ---: | ---: |
+| **1x `py_lru` / `code_edit` decode (tok/s)** | 45.76 / 45.67 | 70.91 / 67.97 | **70.91 / 67.97** | **+55.0% / +48.8%** |
+| **1x 4-prompt decode mean (tok/s)** | 45.73 | 57.91 | **57.91** (`8/8` bit-exact) | **+26.6%** |
+| **4x concurrent decode wall / window (tok/s)** | 83.94 / 89.36 | 88.28 / 94.58 | **88.28 / 94.58** (`errors=0`) | **+5.2% / +5.8%** |
+| **Cold prefill `1K` / `4K` (tok/s)** | 1,272.5 / 1,326.1 | 1,744.7 / 1,763.4 | **1,862.2 / 1,958.8** | **+46.3% / +47.7%** |
+| **Cold prefill `8K` / `16K` (tok/s)** | 1,331.4 / 1,298.8 | 1,820.8 / 1,764.5 | **2,040.5 / 2,094.9** | **+53.3% / +61.3%** |
+| **Cold prefill `32K` (`~50.5K` tok, tok/s)** | 1,222.3 (`41.30s`) | 1,646.0 (`30.69s`) | **2,108.8 (`23.94s`)** | **+72.5%** |
+| **Long-context fidelity (`bench_niah_quality.py`)** | — | `15/15` NIAH, `3/3` QA | **`15/15` NIAH, `3/3` QA (`6/6` kw)** | Verified |
+
+- **DSpark GPU `W=4` beam-search tree (`dspark-Inkling-2-Mini-Q8_0.gguf`)**: on-chip Q4 screening head + Top-512 exact Q8 rescoring, HIP Graph capture, zero-mutation `VerifyTreeGreedy`, device `ArgmaxRows`, and probabilistic cost-table controller.
+- **Controlled lossy prefix acceleration with `0-ULP` fallback (`INKLING2_LOSSY_PREFILL=1` default)**: Quest block-sparse global attention (`top-2048` + sink/window/final-`64`-query dense guard), lossless DSpark SWA prefix skip, FP16 WMMA `Router`/`LoopController`, and prefix MoE `top_k=6` (keeping the last `256` prompt tokens and all decode tokens at `K=8`). Set `INKLING2_LOSSY_PREFILL=0` to restore full `0-ULP` prefill.
 
 ## Supported model files
 
@@ -26,7 +46,7 @@ GGUF only, two layouts:
 
 Accepted tensor types (BF16 is accepted for large matrices; the small tensors may be F32 or BF16, and BF16 ones are widened to F32 once at load, `src/weights.cpp`): F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, Q5_0, IQ4_NL, IQ4_XS and NVFP4
 (ggml type 40, experts only, with the per-expert `.scale`). Anything else is refused with the first
-difference named. Image input needs the projector `mmproj-Inkling-2-Mini-Q8_0.gguf` (ggml-org).
+difference named. Image input needs the projector `mmproj-Inkling-2-Mini-Q8_0.gguf` (ggml-org). Speculative decoding (`--speculative dspark`) uses `dspark-Inkling-2-Mini-Q8_0.gguf`.
 
 Model weights are not part of this repository; see [THIRD_PARTY.md](THIRD_PARTY.md) for their licensing.
 
@@ -147,11 +167,11 @@ The evidence is six synthetic images, not a photo or OCR benchmark. Details are 
 ### Install as a module (primary route)
 
 ```sh
-gufo extension install https://github.com/headbouyJB/inkling2-gufo@<commit> --yes
+gufo extension install https://github.com/Anothers/inkling2-gufo-strix-halo@v0.2.0 --yes
 gufo extension list
 ```
 
-`gufo extension list` should then show a line like `inkling2 0.1.2 [installed, ready]`. `<commit>` is the release commit (the full hash is safest; Gufo accepts any commit or tag).
+`gufo extension list` should then show a line like `inkling2 0.2.0 [installed, ready]`. `<commit>` is the release commit (the full hash is safest; Gufo accepts any commit or tag).
 
 `--yes` skips Gufo's confirmation prompt for unreviewed sources; read the source first (it is native code that runs with your permissions).
 
@@ -177,13 +197,16 @@ build tree at this directory with `GUFO_EXTENSION_DIRS`. Check with `gufo diagno
 ## Running
 
 ```sh
-gufo serve llm \
+gufo serve --host 127.0.0.1 --port 5830 llm \
   --model /path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf \
   --mmproj /path/to/mmproj-Inkling-2-Mini-Q8_0.gguf \
-  --context 65536 --sessions 2 \
-  --cache-ram-bytes 4294967296 --cache-disk /path/to/cache-dir \
-  -i 127.0.0.1 -p 5830
+  --speculative dspark \
+  --dspark-model /path/to/dspark-Inkling-2-Mini-Q8_0.gguf \
+  --context 65536 --sessions 4 \
+  --cache-ram-bytes 4294967296 --cache-disk /path/to/cache-dir
 ```
+
+- `--speculative dspark --dspark-model PATH` enables DSpark draft speculative decoding (`W=4` GPU beam tree). Omit both flags for pure autoregressive decode.
 
 - `--mmproj` enables image input (`/v1/models` then advertises `input_modalities: [text, image]`). Without it, image requests get
   `400 invalid_messages`. The projector path is not discovered automatically.
@@ -221,6 +244,21 @@ The engine switches are read when the engine is created (model load), not per re
 | `INKLING2_DOWN_E` | engine | `0` selects the older MoE down kernel (one block row per token); any non-zero number keeps the default (one block row per token and expert); decode only | 1 | debug (also in checkpoint identity) |
 | `INKLING2_TUNE` | engine | `p,g,d`: kernel-shape variant indices for the projection, gate/up and down GEMVs (`SetTune` in `src/hip/fast.hip`) | 0,0,0 | tuning (also in checkpoint identity) |
 | `INKLING2_NOBATCH` | engine | batched decode runs the sessions one after another | batched | debug |
+| `INKLING2_LOSSY_PREFILL` | engine (`src/hip/fast.hip`) | master toggle for `0.2.0` controlled lossy long-context prefill; `0` restores full `0-ULP` prefill | `1` | performance (also in checkpoint identity) |
+| `INKLING2_SPARSE_ATTN_P` | engine (`src/hip/fast.hip`) | enables Quest block-sparse global attention when `INKLING2_LOSSY_PREFILL=1` | `1` | performance (also in checkpoint identity) |
+| `INKLING2_SPARSE_TOPK` | engine (`src/hip/fast.hip`) | Quest global KV budget in tokens (rounded to 64-key tiles, clamped `[1024, 4096]`) | `2048` | tuning (also in checkpoint identity) |
+| `INKLING2_DSPARK_LAZY_P` | dspark (`src/dspark.cpp`) | skips redundant prefix SWA taps (`<= prompt_end - 2048`) during `UpdateContext` | `1` | performance |
+| `INKLING2_WMMA_CTL_P` | engine (`src/hip/fast.hip`) | enables FP16 WMMA `Router` and `LoopController` kernels for `T >= 256` | `1` | performance (also in checkpoint identity) |
+| `INKLING2_MOE_TOPK_P` | engine (`src/engine.cpp`) | active MoE experts in prefix region (`[4, 8]`; `8` = dense Top-8) | `6` | tuning (also in checkpoint identity) |
+| `INKLING2_MOE_TAIL_EXACT` | engine (`src/engine.cpp`) | trailing prompt tokens preserved at exact `K=8` MoE routing | `256` | tuning (also in checkpoint identity) |
+| `INKLING2_FAST_ATTN_P` | engine (`src/hip/fast.hip`) | prefill global attention variant (`4`=12-wave XOR, `5`=pad LDS, `3`=8-wave `g256`, `0`=legacy) | `4` | tuning (also in checkpoint identity) |
+| `INKLING2_DSPARK_TREE` | runner (`src/runner.cpp`) | enables GPU `W=4` beam-search speculative tree (`0` = linear chain draft) | `1` | performance |
+| `INKLING2_BEAM_STEPS` | runner (`src/runner.cpp`) | max DSpark beam expansion depth (`3..7`) | `3` | tuning |
+| `INKLING2_DSPARK_Q4_HEAD` | dspark (`src/dspark.cpp`) | enables on-chip Q4 screening head + Top-512 exact Q8 rescoring | `1` | performance |
+| `INKLING2_DSPARK_GRAPH` | engine (`src/engine.cpp`) | captures DSpark draft & beam rounds in HIP graphs | `1` | performance |
+| `INKLING2_GPU_ARGMAX` | runner (`src/runner.cpp`) | runs device `ArgmaxRows` on greedy verification/AR steps | `1` | performance |
+| `INKLING2_EWMA_GAMMA` | runner (`src/runner.cpp`) | EWMA decay factor controlling speculative acceptance rate adaptation | `0.78` | tuning |
+| `INKLING2_SUFFIX_FAST` | runner (`src/runner.cpp`) | enables long suffix n-gram draft bypass (`0` = disabled by default) | `0` | tuning |
 | `INKLING2_PF_PROJ_MB` | engine | (decode) MALL warm-up: size in MiB of the next layer's projection weights that a side stream sweeps during small dependent kernels. `0` or unset turns it off | off | tuning |
 | `INKLING2_PF_OPROJ_MB` | engine | parsed like `INKLING2_PF_PROJ_MB` but the value is never used (see below) | off | no effect |
 | `INKLING2_PF_BLOCKS` | engine | thread blocks used by the warm-up sweep; only matters with `INKLING2_PF_PROJ_MB` | 32 | tuning |
@@ -243,8 +281,10 @@ The engine switches are read when the engine is created (model load), not per re
 
 `INKLING2_PF_OPROJ_MB` looks dead: `src/engine.cpp` stores the value in `pf_oproj_bytes`, and nothing reads that field.
 It is kept because deleting it changes nothing; do not rely on it. `INKLING2_SLOWPREFILL`, `INKLING2_SLOWDECODE`,
-`INKLING2_ACT_FAST`, `INKLING2_CTL_F32`, `INKLING2_DOWN_E` and `INKLING2_TUNE` change the numerics, so they are recorded in the
-checkpoint identity; a checkpoint written under one setting is not restored under another.
+`INKLING2_ACT_FAST`, `INKLING2_CTL_F32`, `INKLING2_DOWN_E`, `INKLING2_TUNE`, `INKLING2_LOSSY_PREFILL`, `INKLING2_SPARSE_ATTN_P`,
+`INKLING2_SPARSE_TOPK`, `INKLING2_WMMA_CTL_P`, `INKLING2_MOE_TOPK_P`, `INKLING2_MOE_TAIL_EXACT` and `INKLING2_FAST_ATTN_P`
+change the numerics, so they are recorded in the checkpoint identity; a checkpoint written under one setting is not
+restored under another.
 
 Variables of the helper scripts (see [BUILD.md](BUILD.md) for the first group; none is read by the server):
 
@@ -305,6 +345,14 @@ Other limits:
   benchmark of generated-text quality.
 - Only Gufo v0.35.0 was built with this extension. Gufo main (API 0.3.35) was read, not built.
 
+## Changes in 0.2.0
+
+- **DSpark GPU speculative decoding (`--speculative dspark`)**: `W=4` GPU beam-search tree (`DraftTreeBody`), Q4 shadow screening head + Top-512 Q8 rescoring, zero-mutation `VerifyTreeGreedy`, device `ArgmaxRows`, `greedy_fast` `std::optional` fix, and hardware cost-table adaptive controller (`70.91 tok/s` `py_lru`, `57.91 tok/s` 4-prompt mean).
+- **Zero-spill `NB<=10` GEMVs & batched decode**: eliminated VGPR/private spills in `k_gemv_multi` / `k_gemv` (`88.28 / 94.58 tok/s` across 4 concurrent sessions).
+- **`0-ULP` + controlled lossy prefill stack**: `extension.cmake -O3 -g0`, `BK=32` `128x128` WMMA, `32 MB` MALL `ctl[0]` reuse, `0-ULP` fused `ShortConv4`, `12`-wave `attn_prefill_g384_pf`, plus default `INKLING2_LOSSY_PREFILL=1` (`2,108.8 tok/s` at `32K`, zero decay, `15/15` NIAH, `8/8` bit-exact short decode; `INKLING2_LOSSY_PREFILL=0` restores exact `0-ULP` prefill).
+- Added [tools/bench_niah_quality.py](tools/bench_niah_quality.py) (`15/15` NIAH + `3/3` Long-Context QA) and [docs/dev/v020_strix_halo_dspark_prefill.md](docs/dev/v020_strix_halo_dspark_prefill.md).
+- Manifest version `0.2.0`; updated checkpoint identity switches in `src/runner.cpp`.
+
 ## Changes in 0.1.2
 
 - Batched decode: the routed-expert kernels now run the blocks of every (token, expert) pair for the same rows together, so
@@ -335,6 +383,7 @@ docs/dev/                         development logs (M1 to M5), with the measurem
 
 ## Credits
 
+- Upstream [headbouyJB/inkling2-gufo](https://github.com/headbouyJB/inkling2-gufo) (MIT) for the original Inkling 2 Mini Gufo extension (`0.1.0`-`0.1.2`), NVFP4 decode kernels, cache/vision adapters, and M1-M5 verification logs.
 - [Gufo](https://github.com/gufo-org/gufo) (MIT) provides the extension API and the serving host.
 - llama.cpp and ggml (MIT) served as the numerical oracle and the format reference (see THIRD_PARTY.md); the NVFP4 and
   Q-type block layouts and the Inkling 2 graph were checked against it.

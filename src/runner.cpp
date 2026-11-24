@@ -1541,7 +1541,10 @@ cache::Identity BuildIdentity(const ext::TextRunnerOptions& options, const Engin
   // setting must not be restored under another.
   id << "switches=";
   for (const char* name : {"INKLING2_SLOWPREFILL", "INKLING2_SLOWDECODE", "INKLING2_ACT_FAST",
-                           "INKLING2_CTL_F32", "INKLING2_DOWN_E", "INKLING2_TUNE"}) {
+                           "INKLING2_CTL_F32", "INKLING2_DOWN_E", "INKLING2_TUNE",
+                           "INKLING2_LOSSY_PREFILL", "INKLING2_SPARSE_ATTN_P", "INKLING2_SPARSE_TOPK",
+                           "INKLING2_WMMA_CTL_P", "INKLING2_MOE_TOPK_P", "INKLING2_MOE_TAIL_EXACT",
+                           "INKLING2_FAST_ATTN_P"}) {
     const char* v = std::getenv(name);
     if (v != nullptr) id << name << '=' << v << ',';
   }
