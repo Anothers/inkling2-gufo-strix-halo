@@ -2133,7 +2133,7 @@ struct Engine::Impl {
     }
 
     // output: attention-residual mix, norm, (DSpark ctx capture), lm head, soft cap, crop
-    if (fast_prefill && fast_msg_mix) {
+    if (fast_prefill) {
       fs::MixJob mj{};
       kk::MixStates st = States(cur);
       for (int i = 0; i < st.n; ++i) mj.st[mj.n++] = st.ptr[i];
