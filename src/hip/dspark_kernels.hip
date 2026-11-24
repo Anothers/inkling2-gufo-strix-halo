@@ -73,13 +73,14 @@ struct FusePtrs {
   int pos0;
   int frnn_cap;
   float eps;
+  int row_off;
 };
 
 __global__ void __launch_bounds__(256) k_fuse_taps(FusePtrs p) {
   __shared__ float w[4];
   __shared__ float red[8];
   const int t = blockIdx.x;
-  const int row = blockIdx.y;
+  const int row = blockIdx.y + p.row_off;
   if (threadIdx.x == 0) {
     float mx = -1e30f;
     for (int i = 0; i < 4; ++i) mx = fmaxf(mx, p.fw[row * 4 + i]);
@@ -1279,7 +1280,7 @@ __global__ void __launch_bounds__(256) k_beam_select_step(
 
 void FuseTaps(hipStream_t s, const float* fuse_weight, const float* const dflare_norms[4],
               const float* const taps[4], int n, int pos0, int frnn_cap, float* out_ctx[3],
-              void* frnn_ring, float eps) {
+              void* frnn_ring, float eps, bool global_only) {
   if (n <= 0) return;
   FusePtrs p{};
   p.fw = fuse_weight;
@@ -1293,7 +1294,8 @@ void FuseTaps(hipStream_t s, const float* fuse_weight, const float* const dflare
   p.pos0 = pos0;
   p.frnn_cap = frnn_cap;
   p.eps = eps;
-  k_fuse_taps<<<dim3(n, 4), 256, 0, s>>>(p);
+  p.row_off = global_only ? 1 : 0;
+  k_fuse_taps<<<dim3(n, global_only ? 1 : 4), 256, 0, s>>>(p);
   Check(hipGetLastError(), "fuse_taps");
 }
 

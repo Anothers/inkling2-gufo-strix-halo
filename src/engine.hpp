@@ -87,6 +87,8 @@ public:
     last_argmax_ = -1;
     last_argmax_pos_ = kInvalidDsparkPos;
   }
+  void SetPrefillTargetEnd(std::size_t end) { prefill_target_end_ = end; }
+  [[nodiscard]] std::size_t prefill_target_end() const { return prefill_target_end_; }
 
 private:
   friend class Engine;
@@ -98,6 +100,7 @@ private:
   std::size_t dspark_synced_pos_ = 0;
   std::int32_t last_argmax_ = -1;
   std::size_t last_argmax_pos_ = kInvalidDsparkPos;
+  std::size_t prefill_target_end_ = 0;
   std::size_t bytes_ = 0;
   std::vector<float> logits_;
   std::unique_ptr<DsparkSessionState> dspark;

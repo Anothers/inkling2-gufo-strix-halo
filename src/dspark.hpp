@@ -50,7 +50,8 @@ public:
 
   /// Append `n` consecutive tokens' 4-tap states into session DSpark KV and f_rnn starting at `pos0`.
   void UpdateContext(hipStream_t s, DsparkSessionState& ss, int pos0, int n,
-                     const float* const taps[4], std::size_t scratch_cap_tokens);
+                     const float* const taps[4], std::size_t scratch_cap_tokens,
+                     int prompt_end_pos = -1, bool allow_lazy_swa = false);
 
   /// Draft `n_draft` (1..7) greedy tokens into `out_ids`. Caller must ensure `cur[0..2303]` of
   /// internal draft buffer (exposed via `cur_slot0_ptr()`) already holds rms(embed(anchor_tok)).

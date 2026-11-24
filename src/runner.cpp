@@ -542,7 +542,9 @@ public:
         rows.push_back({lo - offset, hi - lo, e->rows + (lo - e->first) * kVisionDim});
       }
     }
+    st.session().SetPrefillTargetEnd(prompt.size());
     engine_->Forward(st.session(), ids, {}, yield.groups >= 2 ? &yield : nullptr, rows);
+    if (offset + consumed == prompt.size()) st.session().SetPrefillTargetEnd(0);
     // The prompt may end inside the assistant's block (reasoning off: header + text token).
     st.block = Block::kIdle;
     const auto done = offset + consumed;

@@ -70,7 +70,7 @@ struct DraftRuntimeParams {
 
 void FuseTaps(hipStream_t s, const float* fuse_weight, const float* const dflare_norms[4],
               const float* const taps[4], int n, int pos0, int frnn_cap, float* out_ctx[3],
-              void* frnn_ring, float eps);
+              void* frnn_ring, float eps, bool global_only = false);
 
 void GemmQ8(hipStream_t s, int m, int k, const void* w_q8, const float* x, float* y, int n);
 

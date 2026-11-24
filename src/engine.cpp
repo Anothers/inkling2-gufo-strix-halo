@@ -183,6 +183,9 @@ struct Engine::Impl {
   bool fast_wmma_p = true;
   bool fast_rms_f16 = true;
   bool ctl_mall = true;
+  bool wmma_ctl_p = true;
+  int moe_topk_p = 6;
+  int moe_tail_exact = 256;
   float* h_logits_pinned = nullptr;
   int h_logits_cap = 0;
   // INKLING2_PROFILE=1 (needs INKLING2_NOGRAPH=1): per-section GPU time of the decode step
@@ -558,6 +561,13 @@ struct Engine::Impl {
     if (const char* t = std::getenv("INKLING2_FAST_WMMA_P")) fast_wmma_p = std::atoi(t) != 0;
     if (const char* t = std::getenv("INKLING2_FAST_RMS_F16")) fast_rms_f16 = std::atoi(t) != 0;
     if (const char* t = std::getenv("INKLING2_CTL_MALL")) ctl_mall = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_WMMA_CTL_P")) wmma_ctl_p = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_MOE_TOPK_P")) {
+      moe_topk_p = std::clamp(std::atoi(t), 4, 8);
+    }
+    if (const char* t = std::getenv("INKLING2_MOE_TAIL_EXACT")) {
+      moe_tail_exact = std::max(0, std::atoi(t));
+    }
     if (const char* t = std::getenv("INKLING2_MOE_SPLIT")) {
       const int v = std::atoi(t);
       moe_split_min = (v <= 0) ? 999 : (v == 1 ? 4 : v);
@@ -737,7 +747,7 @@ struct Engine::Impl {
   }
 
   // ---- one layer visit ----
-  void Layer(Session& ss, int ip, int slot_idx, const float* msg /*[T][4][2304] or null*/) {
+  void Layer(Session& ss, int ip, int slot_idx, const float* msg /*[T][4][2304] or null*/, bool is_last_prompt_ubatch = false, int prompt_end_pos = -1) {
     const LayerWeights& L = w->layers[ip];
     const bool is_swa = !L.is_global;
     Session::Slot& slot = ss.slots_[slot_idx];
@@ -807,7 +817,10 @@ struct Engine::Impl {
           const LoopController& c = L.loop[kStreamQ + j];
           cj.j[j] = {inp[j].p, inp[j].ld, msg + j * kEmbd, 4 * kEmbd, DF(c.down), DF(c.gain),
                      DF(c.forget), gate64 + static_cast<std::size_t>(j) * U * 64,
-                     (do_rms_f16 && ctl_mall) ? ctl[0] : ctl[j]};
+                     (do_rms_f16 && ctl_mall) ? ctl[0] : ctl[j],
+                     (ctl_half && wmma_ctl_p) ? HW(c.down) : nullptr,
+                     (ctl_half && wmma_ctl_p) ? HW(c.gain) : nullptr,
+                     (ctl_half && wmma_ctl_p) ? HW(c.forget) : nullptr};
         }
         if (do_rms_f16 && ctl_mall) {
           fs::CtlGateOnlyPrefill(s, cj, T, cfg->rms_eps);
@@ -1030,6 +1043,7 @@ struct Engine::Impl {
       pa.eps = cfg->rms_eps;
       pa.tau_floor = static_cast<float>(cfg->log_scale_floor);
       pa.tau_alpha = cfg->log_scale_alpha;
+      pa.is_last_ubatch = is_last_prompt_ubatch ? 1 : 0;
       if (fc_kv) {
         pa.wk = DF(L.attn_k_conv);
         pa.wv = DF(L.attn_v_conv);
@@ -1126,7 +1140,10 @@ struct Engine::Impl {
         fs::CtlPJobs cj{};
         cj.n = 1;
         cj.j[0] = {mixf, kEmbd, msg + 3 * kEmbd, 4 * kEmbd, DF(c.down), DF(c.gain), DF(c.forget),
-                   gate64, ctl[0]};
+                   gate64, ctl[0],
+                   (ctl_half && wmma_ctl_p) ? HW(c.down) : nullptr,
+                   (ctl_half && wmma_ctl_p) ? HW(c.gain) : nullptr,
+                   (ctl_half && wmma_ctl_p) ? HW(c.forget) : nullptr};
         fs::CtlPrefill(s, cj, T, cfg->rms_eps);
       } else {
         Control(L.loop[kStreamFfn], {mixf, kEmbd}, msg + 3 * kEmbd, 4 * kEmbd, ctl[0]);
@@ -1149,11 +1166,20 @@ struct Engine::Impl {
     PMark("p_f_in");
     // G. MoE
     const bool fuse_ffn_tail = fc_ffn && (lf[ip].moe >= 0);
-    Moe(L, lf[ip], fuse_ffn_tail, h16_ready);
+    int moe_k_eff = 8;
+    int moe_prefix_cut = 0;
+    if (fast_prefill && fs::LossyPrefillEnabled() && moe_topk_p < 8 && prompt_end_pos > 0) {
+      moe_k_eff = moe_topk_p;
+      const int end_pos = pos0 + T;
+      const int tail_start = prompt_end_pos - moe_tail_exact;
+      if (end_pos <= tail_start) moe_prefix_cut = T;
+      else if (tail_start > pos0) moe_prefix_cut = tail_start - pos0;
+    }
+    Moe(L, lf[ip], fuse_ffn_tail, h16_ready, moe_prefix_cut, moe_k_eff);
     PMark("p_moe");
     if (fuse_ffn_tail) {
       fs::SumPairsConvResidPrefill(s, ye, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), cur, T,
-                                   1.0f / std::sqrt(5.0f));
+                                   1.0f / std::sqrt(5.0f), moe_prefix_cut, moe_k_eff);
     } else {
       kk::Conv(s, moe, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), nullptr, AO, T, kEmbd, 128,
                1.0f / std::sqrt(5.0f));
@@ -1184,15 +1210,23 @@ struct Engine::Impl {
           "items");
   }
 
-  void Moe(const LayerWeights& L, const LayerFast& F, bool skip_sum = false, bool h16_ready = false) {
+  void Moe(const LayerWeights& L, const LayerFast& F, bool skip_sum = false, bool h16_ready = false,
+           int moe_prefix_cut = 0, int moe_k_eff = 8) {
     const int E = static_cast<int>(cfg->n_expert), K = static_cast<int>(cfg->n_expert_used);
     const int nff = static_cast<int>(cfg->n_ff_expert);
-    if (fast_prefill)
+    if (fast_prefill && ctl_half && wmma_ctl_p && fs::LossyPrefillEnabled() && F.moe >= 0 && T >= 256) {
+      if (!h16_ready) {
+        fs::CvtF16(s, h, p_h16, static_cast<std::size_t>(T) * kEmbd);
+        h16_ready = true;
+      }
+      fs::RouterWmmaF16(s, HW(L.ffn_gate_inp), p_h16, rlog, T);
+    } else if (fast_prefill)
       fs::RouterPrefill(s, DF(L.ffn_gate_inp), h, rlog, T);
     else
       G(L.ffn_gate_inp, h, kEmbd, rlog, E, T);
     if (fast_prefill && K == 8 && E == 128)
-      fs::TopkPrefill(s, rlog, DF(L.exp_probs_b), ids_d, wts, T, cfg->expert_weights_scale);
+      fs::TopkPrefill(s, rlog, DF(L.exp_probs_b), ids_d, wts, T, cfg->expert_weights_scale,
+                      moe_prefix_cut, moe_k_eff);
     else
       kk::RouterTopK(s, rlog, DF(L.exp_probs_b), ids_d, wts, T, E, K, cfg->expert_weights_scale);
     const int P = T * K;
@@ -1211,7 +1245,7 @@ struct Engine::Impl {
       // identical prefills must give identical bits, which the cache and seeded sampling rely on)
       fs::MoeDownPrefill(s, F.moe, tile, D(L.ffn_down_exps),
                          L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr, p_act16, moe, ye, T, mws,
-                         max_items, kEmbd, !skip_sum);
+                         max_items, kEmbd, !skip_sum, moe_prefix_cut, moe_k_eff);
       return;
     }
     fs::RouteBuild(s, ids_d, P, E, off_d, sorted_d);
@@ -2030,7 +2064,8 @@ struct Engine::Impl {
 
   // ---- one ubatch ----
   void Ubatch(Session& ss, std::span<const std::int32_t> tok, int first_idx, bool last_ubatch,
-              const LogitsSink& sink, YieldRun* yr = nullptr) {
+              int prompt_end_pos, const LogitsSink& sink, YieldRun* yr = nullptr) {
+    const bool is_final_prompt_ubatch = last_ubatch && (static_cast<int>(ss.pos_) + static_cast<int>(tok.size()) >= prompt_end_pos);
     T = static_cast<int>(tok.size());
     pos0 = static_cast<int>(ss.pos_);
     PMark("p_ub_init");
@@ -2075,7 +2110,7 @@ struct Engine::Impl {
     int visit = 0;
     for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip) {
       maybe_ptap(visit);
-      Layer(ss, ip, ip, nullptr);
+      Layer(ss, ip, ip, nullptr, is_final_prompt_ubatch, prompt_end_pos);
       Tap(visit++, "l_out");
       MaybeYield(yr, true);  // M2 hook
     }
@@ -2095,7 +2130,7 @@ struct Engine::Impl {
            ++ip) {
         maybe_ptap(visit);
         if (pass == 0) {
-          Layer(ss, ip, ip, nullptr);
+          Layer(ss, ip, ip, nullptr, is_final_prompt_ubatch, prompt_end_pos);
         } else {
           if (fast_prefill && fast_msg_mix) {
             fs::MixJob mj{};
@@ -2114,7 +2149,7 @@ struct Engine::Impl {
           }
           const int slot = static_cast<int>(cfg->n_phys) + (pass - 1) * core_len +
                            (ip - static_cast<int>(cfg->core_start));
-          Layer(ss, ip, slot, msgs);
+          Layer(ss, ip, slot, msgs, is_final_prompt_ubatch, prompt_end_pos);
         }
         Tap(visit++, "l_out");
         MaybeYield(yr, true);  // M2 hook
@@ -2122,7 +2157,7 @@ struct Engine::Impl {
     }
     for (int ip = static_cast<int>(cfg->core_end); ip < static_cast<int>(cfg->n_phys); ++ip) {
       maybe_ptap(visit);
-      Layer(ss, ip, ip, nullptr);
+      Layer(ss, ip, ip, nullptr, is_final_prompt_ubatch, prompt_end_pos);
       Tap(visit++, "l_out");
       if (visit < 48) MaybeYield(yr, true);  // M2 hook (the last visit is followed by the head)
     }
@@ -2150,7 +2185,7 @@ struct Engine::Impl {
     PMark("p_out_norm");
     if (ds_sync) {
       const float* ptaps[4] = {p_taps[0], p_taps[1], p_taps[2], hn};
-      eng->dspark_->UpdateContext(s, *ss.dspark, pos0, T, ptaps, U);
+      eng->dspark_->UpdateContext(s, *ss.dspark, pos0, T, ptaps, U, prompt_end_pos, !sink);
       ss.dspark_synced_pos_ = static_cast<std::size_t>(pos0 + T);
       PMark("p_dspark");
     }
@@ -2389,15 +2424,19 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, const Log
     if (sink) sink(0, 1, s.logits_.data());
     return;
   }
+  const int prompt_end_pos = static_cast<int>(
+      s.prefill_target_end() > s.pos_ + tokens.size() ? s.prefill_target_end()
+                                                      : (s.pos_ + tokens.size()));
   std::size_t done = 0;
   while (done < tokens.size()) {
     const std::size_t n = std::min<std::size_t>(ubatch_, tokens.size() - done);
     if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + n);  // M2 hook
     impl_->Ubatch(s, tokens.subspan(done, n), static_cast<int>(done), done + n == tokens.size(),
-                  sink, yr);
+                  prompt_end_pos, sink, yr);
     done += n;
     if (yr != nullptr && done < tokens.size()) impl_->MaybeYield(yr, false);  // between ubatches
   }
+  if (static_cast<int>(s.pos_) >= prompt_end_pos) s.SetPrefillTargetEnd(0);
   Check(hipStreamSynchronize(impl_->s), "forward sync");
 }
 

@@ -312,7 +312,7 @@ void MoeGuPrefill(hipStream_t s, int fmt, int tile, const void* w, const float* 
 /// `pairs`: scratch of ntok * 8 * d floats.
 void MoeDownPrefill(hipStream_t s, int fmt, int tile, const void* w, const float* escale,
                     const void* act16, float* y, float* pairs, int ntok, const MoeWs& ws, int max_items,
-                    int d, bool sum_pairs = true);
+                    int d, bool sum_pairs = true, int prefix_cut = 0, int k_eff = 8);
 
 struct PrefillAttn {
   int n, pos0, cap, swa;
@@ -331,7 +331,11 @@ struct PrefillAttn {
   float *cs_k = nullptr, *cs_v = nullptr;
   float conv_scale = 0.f;
   int fuse_kv_conv = 0;
+  int is_last_ubatch = 0;
 };
+
+/// Controlled lossy prefill master switch (`INKLING2_LOSSY_PREFILL`, default true).
+bool LossyPrefillEnabled();
 /// kv_write (optionally fused with K/V ShortConv4) + Q/R prologue + WMMA flash attention.
 void AttnPrefill(hipStream_t s, const PrefillAttn& a);
 /// Fused post-attn ShortConv4 + state update + residual/block update (0-ULP, no AO buffer).
@@ -339,7 +343,8 @@ void PostConvResidPrefill(hipStream_t s, const float* x, float* state, const flo
                           float* cur, float* blk, int t_count, float scale);
 /// Fused k_sum_pairs(ye) + FFN ShortConv4 + state update + residual add (0-ULP, no moe/AO buffers).
 void SumPairsConvResidPrefill(hipStream_t s, const float* pairs, float* state, const float* w,
-                              float* cur, int t_count, float scale);
+                              float* cur, int t_count, float scale,
+                              int prefix_cut = 0, int k_eff = 8);
 
 
 /// Prefill loop controller and router over T tokens (F32 weights, tiled SIMT).
@@ -353,6 +358,9 @@ struct CtlPJob {
   const float* forget;  // [2304][64]
   float* g64;           // [T][64] scratch
   float* out;           // [T][2304]
+  const void* down_h = nullptr;    // optional __half [64][4608]
+  const void* gain_h = nullptr;    // optional __half [2304][64]
+  const void* forget_h = nullptr;  // optional __half [2304][64]
 };
 struct CtlPJobs {
   CtlPJob j[3];
@@ -363,9 +371,11 @@ void CtlGateOnlyPrefill(hipStream_t s, const CtlPJobs& jobs, int t, float eps);
 void CtlApplyOnePrefill(hipStream_t s, const CtlPJobs& jobs, int job_idx, int t);
 /// logits[t][r] = W[r] . x[t] for the F32 [128][2304] router.
 void RouterPrefill(hipStream_t s, const float* w, const float* x, float* logits, int t);
-/// Sigmoid, biased top-8 and renormalisation of router logits [t][128] (wave per token).
+/// FP16 WMMA router logits [t][128] = ah[t][2304] * w_f16[128][2304]^T (lossy prefill fast path).
+void RouterWmmaF16(hipStream_t s, const void* w_f16, const void* ah_f16, float* logits, int t);
+/// Sigmoid, biased top-k and renormalisation of router logits [t][128] (wave per token).
 void TopkPrefill(hipStream_t s, const float* logits, const float* bias, int* ids, float* wts, int t,
-                 float rscale);
+                 float rscale, int prefix_cut = 0, int k_eff = 8);
 struct SkinnyJob {
   const float* x;
   int ldx;

@@ -290,9 +290,18 @@ void DsparkEngine::EnsureCtxScratch(int n) {
 }
 
 void DsparkEngine::UpdateContext(hipStream_t s, DsparkSessionState& ss, int pos0, int n,
-                                 const float* const taps[4], std::size_t) {
+                                 const float* const taps[4], std::size_t,
+                                 int prompt_end_pos, bool allow_lazy_swa) {
   if (n <= 0) return;
   EnsureCtxScratch(n);
+  static const bool lazy_swa_on = []() {
+    const char* v = std::getenv("INKLING2_DSPARK_LAZY_P");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  const bool only_l1_global =
+      w_.layers[0].is_swa && !w_.layers[1].is_swa && w_.layers[2].is_swa;
+  const bool global_only = allow_lazy_swa && lazy_swa_on && only_l1_global &&
+                           prompt_end_pos > 0 && (pos0 + n <= prompt_end_pos - kSwaRing);
   const float* norms[4] = {
       w_.layers[0].dflare_norm,
       w_.layers[1].dflare_norm,
@@ -300,9 +309,10 @@ void DsparkEngine::UpdateContext(hipStream_t s, DsparkSessionState& ss, int pos0
       w_.markov_dflare_norm,
   };
   dspark::FuseTaps(s, w_.fuse_weight, norms, taps, n, pos0, ss.frnn_cap, d_ctx_fused_, ss.frnn_ring,
-                   w_.rms_eps);
+                   w_.rms_eps, global_only);
   for (int il = 0; il < 3; ++il) {
     const auto& L = w_.layers[il];
+    if (global_only && L.is_swa) continue;
     if (fast_ctx_ && n >= 128) {
       fast::CvtF16(s, d_ctx_fused_[il], d_ctx_f16_, static_cast<std::size_t>(n) * 2304);
       const fast::DenseProjJob jobs[2] = {{L.k_proj_ctx, d_ctx_k_tmp_, 1024},
