@@ -20,6 +20,7 @@
 #include <gufo/ext/gguf_reader.hpp>
 
 #include "src/config.hpp"
+#include "src/dspark.hpp"
 #include "src/weights.hpp"
 
 namespace gufo::models::inkling2 {
@@ -77,15 +78,29 @@ public:
   /// Logits (vocab_text floats, soft-capped) of the last evaluated token; empty before any.
   [[nodiscard]] const std::vector<float>& logits() const { return logits_; }
   [[nodiscard]] std::size_t allocated_bytes() const { return bytes_; }
+  [[nodiscard]] bool dspark_ready() const { return dspark != nullptr && dspark_synced_pos_ == pos_; }
+  [[nodiscard]] std::size_t dspark_synced_pos() const { return dspark_synced_pos_; }
+  [[nodiscard]] std::int32_t last_argmax() const { return last_argmax_; }
+  [[nodiscard]] std::size_t last_argmax_pos() const { return last_argmax_pos_; }
+  void InvalidateDspark() { dspark_synced_pos_ = kInvalidDsparkPos; }
+  void InvalidateArgmax() {
+    last_argmax_ = -1;
+    last_argmax_pos_ = kInvalidDsparkPos;
+  }
 
 private:
   friend class Engine;
   friend class SessionStateAccess;  // M2 hook: export/import of the per-visit state
   Session() = default;
+  static constexpr std::size_t kInvalidDsparkPos = ~std::size_t{0};
   SessionHooks* hooks_ = nullptr;  // M2 hook
   std::size_t pos_ = 0;
+  std::size_t dspark_synced_pos_ = 0;
+  std::int32_t last_argmax_ = -1;
+  std::size_t last_argmax_pos_ = kInvalidDsparkPos;
   std::size_t bytes_ = 0;
   std::vector<float> logits_;
+  std::unique_ptr<DsparkSessionState> dspark;
   struct Slot {
     void* k = nullptr;  // f16 [rows][1024]
     void* v = nullptr;
@@ -113,6 +128,10 @@ public:
   /// Rows of one sliding-window ring (window + ubatch); the cache layer (M2) sizes against it.
   [[nodiscard]] std::uint32_t ring_rows() const { return 1024 + ubatch_; }
 
+  [[nodiscard]] bool AttachDspark(const std::string& gguf_path, std::string* error);
+  [[nodiscard]] bool has_dspark() const { return dspark_ != nullptr; }
+  [[nodiscard]] const DsparkEngine* dspark() const { return dspark_.get(); }
+
   [[nodiscard]] std::unique_ptr<Session> NewSession();
   void Reset(Session& s);
 
@@ -132,6 +151,7 @@ public:
   void Synchronize();
 
   static constexpr std::size_t kMaxDecodeBatch = 4;
+  static constexpr std::size_t kMaxVerify = 12;
   /// One decode step (one token each) for up to 4 distinct sessions under a single lock. The runner's
   /// `AdvanceBatch` calls it. M3: one graph launch reads the weights once for all tokens (GEMV -> small
   /// GEMM over the tokens, MoE per (token, expert) pair, attention per session); each session's
@@ -140,6 +160,43 @@ public:
   /// True when DecodeBatch can run several sessions as one step (otherwise it runs them one by one).
   [[nodiscard]] bool batch_capable() const;
   void DecodeBatch(std::span<Session* const> sessions, std::span<const std::int32_t> tokens);
+
+  /// Generate `n_draft` (1..7) greedy draft tokens anchored on `anchor_tok` at `s.position() + 1`.
+  void DraftTokens(Session& s, std::int32_t anchor_tok, int n_draft,
+                   std::vector<std::int32_t>& out_ids);
+
+  /// Generate a W=4 beam tree (`1 + beam_steps * 4` BeamNodes, node 0 = anchor) in `out_pool`.
+  void DraftTree(Session& s, std::int32_t anchor_tok, int beam_steps,
+                 std::vector<dspark::BeamNode>& out_pool);
+
+  /// Evaluate `K` (1..kMaxVerify) consecutive candidate tokens of `s` starting at `s.position()`.
+  /// Writes `K * vocab_text` soft-capped logits into `all_logits` without advancing `s.pos_`.
+  /// Must be paired with `CommitVerified(s, accepted, ...)`.
+  void VerifyBlock(Session& s, std::span<const std::int32_t> tokens,
+                   std::vector<float>& all_logits);
+
+  /// Fast greedy verification path: evaluates `K` tokens on device, runs two-stage GPU argmax over
+  /// the `K` logit rows, and transfers only `K * 4` bytes to `out_argmax_ids` (0 MiB D2H).
+  void VerifyBlockGreedy(Session& s, std::span<const std::int32_t> tokens,
+                         std::vector<std::int32_t>& out_argmax_ids);
+
+  /// Commit the first `accepted` (1..K) verified tokens, restoring ShortConv4 state if `accepted < K`.
+  void CommitVerified(Session& s, std::size_t pos0, std::size_t accepted, std::size_t total_verified,
+                      const float* accepted_logits);
+
+  /// Fast greedy commit: restores short-conv snapshot if needed, copies ONLY the single winning
+  /// logit row (`logits_d + (accepted - 1) * V`) to `s.logits_`, and caches `last_argmax_tok`.
+  void CommitVerifiedFromDevice(Session& s, std::size_t pos0, std::size_t accepted,
+                                std::size_t total_verified, std::int32_t last_argmax_tok);
+
+  /// Tree verification greedy entry: evaluates `tokens.size()` (<= kMaxVerify) tree nodes where
+  /// node 0 is root at `s.position()` (parent=-1), `parents[i]` in `[0..i-1]` for i>0.
+  void VerifyTreeGreedy(Session& s, std::span<const std::int32_t> tokens,
+                        std::span<const int> parents, std::vector<std::int32_t>& out_argmax_ids);
+
+  /// Commit the winning path `win_nodes` (`[0]=0`, increasing depths) after VerifyTreeGreedy.
+  void CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::span<const int> win_nodes,
+                                    std::int32_t last_argmax_tok);
 
   /// Optional per-visit hidden-state tap for bisecting against llama.cpp: called with the
   /// visit index (0..47), a label ("l_out" or "ffn_inp") and the first token's [2304] row.
@@ -152,6 +209,7 @@ private:
   std::unique_ptr<Impl> impl_;
   Inkling2Weights weights_;
   std::shared_ptr<const core::GgufReader> reader_;
+  std::unique_ptr<DsparkEngine> dspark_;
   std::size_t weight_bytes_ = 0;
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = 2048;  // INKLING2_UBATCH overrides (256..4096, multiple of 16)

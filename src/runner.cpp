@@ -10,6 +10,7 @@
 #include "src/runner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -78,6 +79,14 @@ public:
   /// a second time); the turn ends there instead. `answer_done` is set by Advance, per request.
   bool answer_only{false};
   bool answer_done{false};
+  std::vector<std::int32_t> history_tokens;
+  double ewma_acc{1.65};
+  double ewma_trials{3.0};
+  int ar_probe_rem{0};
+  int ar_probe_interval{8};
+  bool ar_probe_next{false};
+  int consec_reject{0};
+  int cool_rem{0};
   /// The request's images (set by SetPromptContext; null for a text-only prompt).
   std::shared_ptr<const Inkling2PromptContext> prompt;
   [[nodiscard]] g::TextRunnerMeasuredResources MeasuredResources() const noexcept override {
@@ -139,14 +148,16 @@ class Inkling2Runner final : public g::HipTextModelRunner {
 public:
   Inkling2Runner(std::shared_ptr<Engine> engine, std::unique_ptr<::inkling2::text::Tokenizer> tok,
                  std::uint32_t max_context, cache::Identity identity, bool durable,
-                 std::unique_ptr<vision::VisionEncoder> vision = nullptr, std::string vision_identity = {})
+                 std::unique_ptr<vision::VisionEncoder> vision = nullptr, std::string vision_identity = {},
+                 std::uint32_t max_draft_tokens = 5)
       : engine_(std::move(engine)),
         tok_(std::move(tok)),
         max_context_(max_context),
         identity_(std::move(identity)),
         durable_(durable),
         vision_(std::move(vision)),
-        vision_identity_(std::move(vision_identity)) {
+        vision_identity_(std::move(vision_identity)),
+        max_draft_tokens_(std::clamp<std::uint32_t>(max_draft_tokens, 1u, static_cast<std::uint32_t>(Engine::kMaxVerify - 1))) {
     namespace d = ::inkling2::text::dialect;
     const auto id = [&](std::string_view spelling) {
       const auto t = tok_->FindSpecial(spelling);
@@ -157,6 +168,57 @@ public:
     t_thinking_ = id(d::kThinking);
     t_end_message_ = id(d::kEndMessage);
     t_invoke_ = id(d::kInvokeJson);
+    if (const char* env_n = std::getenv("INKLING2_DSPARK_N")) {
+      const int v = std::atoi(env_n);
+      if (v >= 1 && v <= static_cast<int>(Engine::kMaxVerify - 1))
+        max_draft_tokens_ = static_cast<std::uint32_t>(v);
+    }
+    if (const char* env_a = std::getenv("INKLING2_DSPARK_ADAPT"))
+      dspark_adapt_ = (std::atoi(env_a) != 0);
+    if (const char* env_l = std::getenv("INKLING2_LOOKUP"))
+      lookup_enabled_ = (std::atoi(env_l) != 0);
+    if (const char* env_p = std::getenv("INKLING2_DSPARK_PROFILE"))
+      dspark_profile_ = (std::atoi(env_p) != 0);
+    if (const char* env_ga = std::getenv("INKLING2_GPU_ARGMAX"))
+      gpu_argmax_ = (std::atoi(env_ga) != 0);
+    if (const char* env_gm = std::getenv("INKLING2_EWMA_GAMMA")) {
+      const double g = std::atof(env_gm);
+      if (g > 0.0 && g < 1.0) ewma_gamma_ = g;
+    }
+    if (const char* env_dt = std::getenv("INKLING2_DSPARK_TREE"))
+      dspark_tree_ = (std::atoi(env_dt) != 0);
+    if (const char* env_sf = std::getenv("INKLING2_SUFFIX_FAST"))
+      suffix_fast_ = (std::atoi(env_sf) != 0);
+    if (const char* env_sm = std::getenv("INKLING2_SUFFIX_MAX_D"))
+      suffix_max_d_ = std::clamp(std::atoi(env_sm), 2, static_cast<int>(Engine::kMaxVerify - 1));
+    if (const char* env_tm = std::getenv("INKLING2_TREE_MAX_M"))
+      tree_max_m_ = std::clamp(std::atoi(env_tm), 2, static_cast<int>(Engine::kMaxVerify));
+    if (const char* env_al = std::getenv("INKLING2_TREE_ALPHA")) {
+      const double a = std::atof(env_al);
+      if (a > 0.05 && a <= 4.0) tree_alpha_ = a;
+    }
+    if (const char* env_cl = std::getenv("INKLING2_TREE_COOL"))
+      tree_cool_ = std::clamp(std::atoi(env_cl), 0, 32);
+    if (const char* env_gr = std::getenv("INKLING2_GRAFT_4GRAM"))
+      graft_4gram_ = (std::atoi(env_gr) != 0);
+    if (const char* env_bs = std::getenv("INKLING2_BEAM_STEPS"))
+      beam_steps_ = std::clamp(std::atoi(env_bs), 3, 7);
+    if (const char* env_ps = std::getenv("INKLING2_TREE_PSCALE")) {
+      const double ps = std::atof(env_ps);
+      if (ps > 0.05 && ps <= 2.0) tree_pscale_ = ps;
+    }
+    if (const char* env_sg = std::getenv("INKLING2_SUFFIX_MIN_GRAM"))
+      suffix_min_gram_ = std::clamp(std::atoi(env_sg), 4, 8);
+    if (const char* env_ct = std::getenv("INKLING2_COOL_THR")) {
+      const double ct = std::atof(env_ct);
+      if (ct >= 0.0 && ct <= 0.9) tree_cool_thr_ = ct;
+    }
+    if (const char* env_mm = std::getenv("INKLING2_SUFFIX_MIN_MATCHES"))
+      suffix_min_matches_ = std::clamp(std::atoi(env_mm), 1, 4);
+    if (const char* env_fm = std::getenv("INKLING2_FORCE_M"))
+      force_m_ = std::clamp(std::atoi(env_fm), 0, static_cast<int>(Engine::kMaxVerify));
+    if (const char* env_pc = std::getenv("INKLING2_PROFILE_COSTS"))
+      profile_costs_ = (std::atoi(env_pc) != 0);
   }
 
   // ---- descriptor, claim, plans ----
@@ -169,6 +231,7 @@ public:
     d.capabilities.incremental_prefill = true;
     d.capabilities.final_token_advance_required = false;
     d.capabilities.incremental_text_is_exact = true;  // the streamed pieces are the text (Piece())
+    d.capabilities.multi_token_decode = engine_->has_dspark();
     d.capabilities.prefix_reuse = true;
     d.capabilities.in_pass_checkpoint = false;  // checkpoints are taken between prefill passes
     sampling::TextSamplingValues v;  // Unsloth/OpenAI defaults: temperature 1, no truncation
@@ -193,6 +256,9 @@ public:
     c.per_request_state_bytes = engine_->session_bytes();
     // Activations and MoE staging are shared by all sessions and already allocated by the engine.
     c.temporary_scratch_bytes = 0;
+    if (engine_->has_dspark()) {
+      c.resident_weights_bytes = c.resident_weights_bytes.value_or(0) + engine_->dspark()->weight_bytes();
+    }
     if (vision_) {  // the encoder's weights (~0.65 GB as f16) and its workspace for a 4096-token image
       c.resident_weights_bytes = c.resident_weights_bytes.value_or(0) + vision_->device_bytes();
       c.temporary_scratch_bytes = c.temporary_scratch_bytes.value_or(0) + kVisionScratchBytes;
@@ -390,6 +456,14 @@ public:
     st.call_required = c != nullptr && c->call_required;
     st.answer_only = c != nullptr && c->answer_only;
     st.answer_done = false;
+    st.history_tokens.clear();
+    st.ewma_acc = 1.65;
+    st.ewma_trials = 3.0;
+    st.ar_probe_rem = 0;
+    st.ar_probe_interval = 8;
+    st.ar_probe_next = false;
+    st.consec_reject = 0;
+    st.cool_rem = 0;
     st.call_names = c != nullptr ? c->call_names : decltype(st.call_names){};
     st.call_prefix.clear();
   }
@@ -473,6 +547,11 @@ public:
     st.block = Block::kIdle;
     const auto done = offset + consumed;
     if (done == prompt.size()) {
+      const std::size_t keep = std::min<std::size_t>(prompt.size(), 8192);
+      st.history_tokens.resize(keep);
+      const std::size_t start = prompt.size() - keep;
+      for (std::size_t i = 0; i < keep; ++i)
+        st.history_tokens[i] = static_cast<std::int32_t>(prompt[start + i]);
       if (done >= 1 && prompt[done - 1] == t_header_) st.block = Block::kAfterHeader;
       if (done >= 2 && prompt[done - 2] == t_header_ && prompt[done - 1] == t_text_)
         st.block = Block::kText;
@@ -480,11 +559,9 @@ public:
     return {.consumed_tokens = consumed, .decode_ready = offset + consumed == prompt.size()};
   }
 
-  [[nodiscard]] g::TextDecodeSelection SelectNext(
-      g::TextRunnerState& state, sampling::SamplerState& sampler) const override {
-    auto& st = Require(state);
-    if (st.session().position() >= max_context_ || st.answer_done) return {.stop = true, .piece = {}};
-    const auto& raw = st.session().logits();
+  [[nodiscard]] g::TextDecodeSelection SelectFromLogits(
+      const Inkling2State& st, std::span<const float> raw, bool stop_at_eos,
+      sampling::SamplerState& sampler) const {
     if (raw.empty()) throw std::runtime_error("Inkling 2 Mini token selection has no logits");
     // Reasoning off: the template's effort level 0 does not stop the model from opening a thinking
     // block, so the thinking token cannot follow a header. With a call required the block is the call:
@@ -511,13 +588,629 @@ public:
           if (t < raw.size()) masked[t] = raw[t];
       }
     }
-    const auto& logits = masked.empty() ? raw : masked;
+    const std::span<const float> logits = masked.empty() ? raw : std::span<const float>(masked);
     const auto token = static_cast<g::TextRunnerToken>(sampler.Sample(logits));
-    const bool stop = state.stop_at_eos() && tok_->IsStop(token);
+    const bool stop = stop_at_eos && tok_->IsStop(token);
     return {.stop = stop,
             .token = token,
             .piece = stop ? std::string{} : Piece(st.block, token),
             .logprobs = sampling::CollectLogprobs(raw, token, sampler.config().logprobs)};  // the model's own distribution
+  }
+  [[nodiscard]] g::TextDecodeSelection SelectNext(
+      g::TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    auto& st = Require(state);
+    if (st.session().position() >= max_context_ || st.answer_done) return {.stop = true, .piece = {}};
+    return SelectFromLogits(st, st.session().logits(), state.stop_at_eos(), sampler);
+  }
+  [[nodiscard]] g::TextDecodeStep DecodeStep(
+      g::TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    if (max_tokens == 0) return {};
+    auto& st = Require(state);
+    const std::size_t pos0 = st.session().position();
+    if (pos0 >= max_context_ || st.answer_done) return {.selections = {}, .stop = true};
+    if (!engine_->has_dspark() || !st.session().dspark_ready() || pos0 == 0 || max_tokens <= 1 ||
+        pos0 + 2 > max_context_) {
+      return g::TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    }
+
+    const bool greedy_fast =
+        gpu_argmax_ && !sampler.config().logprobs.has_value() &&
+        sampler.config().temperature == 0.0F && !sampler.config().penalties_enabled() &&
+        !sampler.ForcedToken().has_value() && !sampler.NeedsConstraintMask() &&
+        st.block != Block::kAfterHeader && st.block != Block::kTool;
+    sampling::SamplerState tentative = sampler;
+    g::TextDecodeSelection sel0;
+    const auto ds0 = tentative.SaveDrawState();
+    if (ds0.pending.has_value() && !sampler.config().logprobs.has_value() &&
+        st.block != Block::kAfterHeader && st.block != Block::kTool) {
+      const auto tok = static_cast<g::TextRunnerToken>(*ds0.pending);
+      tentative.RestoreDrawState({ds0.rng, std::nullopt});
+      const bool stop = state.stop_at_eos() && tok_->IsStop(tok);
+      sel0 = {.stop = stop,
+              .token = tok,
+              .piece = stop ? std::string{} : Piece(st.block, tok),
+              .logprobs = std::nullopt};
+    } else if (greedy_fast && !ds0.pending.has_value() &&
+               st.session().last_argmax_pos() == pos0 && st.session().last_argmax() >= 0 &&
+               tentative.CanSelectArgmax(static_cast<sampling::TokenId>(st.session().last_argmax()))) {
+      const auto tok = static_cast<g::TextRunnerToken>(st.session().last_argmax());
+      const bool stop = state.stop_at_eos() && tok_->IsStop(tok);
+      sel0 = {.stop = stop,
+              .token = tok,
+              .piece = stop ? std::string{} : Piece(st.block, tok),
+              .logprobs = std::nullopt};
+    } else {
+      sel0 = SelectFromLogits(st, st.session().logits(), state.stop_at_eos(), tentative);
+    }
+    if (sel0.stop) {
+      sampler.CopyDrawStateFrom(tentative);
+      return {.selections = {}, .stop = true, .terminal_logprobs = std::move(sel0.logprobs)};
+    }
+    if (st.answer_only && st.block == Block::kText && sel0.token == t_end_message_) {
+      Advance(state, sel0.token);
+      sampler.CopyDrawStateFrom(tentative);
+      g::TextDecodeStep single;
+      single.selections.push_back(std::move(sel0));
+      return single;
+    }
+
+    const int max_d_cap = static_cast<int>(std::min<std::size_t>(
+        {max_draft_tokens_, Engine::kMaxVerify - 1, max_tokens - 1, max_context_ - pos0 - 1}));
+    if (max_d_cap <= 0) {
+      Advance(state, sel0.token);
+      sampler.CopyDrawStateFrom(tentative);
+      g::TextDecodeStep single;
+      single.selections.push_back(std::move(sel0));
+      return single;
+    }
+
+    const std::size_t V = engine_->config().n_vocab_text;
+    const g::TextRunnerToken tok0 = sel0.token;
+    std::vector<std::int32_t> draft_ids;
+    bool used_lookup = false;
+
+    // 1. Unambiguous long suffix fast-path (greedy path, 0 ms draft overhead)
+    if (greedy_fast && suffix_fast_ && max_d_cap >= 2 && force_m_ == 0 &&
+        TryUnambiguousSuffix(st, static_cast<std::int32_t>(tok0),
+                             std::min(max_d_cap, suffix_max_d_), V, 10, suffix_min_gram_, draft_ids, suffix_min_matches_)) {
+      used_lookup = true;
+      const int n_draft = static_cast<int>(draft_ids.size());
+      std::vector<std::int32_t> verify_tokens;
+      verify_tokens.reserve(1 + static_cast<std::size_t>(n_draft));
+      verify_tokens.push_back(static_cast<std::int32_t>(tok0));
+      for (int i = 0; i < n_draft; ++i) verify_tokens.push_back(draft_ids[i]);
+
+      std::vector<std::int32_t> argmax_ids;
+      engine_->VerifyBlockGreedy(st.session(), verify_tokens, argmax_ids);
+
+      g::TextDecodeStep step;
+      step.selections.push_back(std::move(sel0));
+      CommitToken(st, tok0);
+      tentative.Accept(static_cast<sampling::TokenId>(tok0));
+      std::size_t accepted = 1;
+      std::size_t acc_d = 0;
+      bool can_next = true;
+      for (int j = 0; j < n_draft; ++j) {
+        if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+        if (st.block == Block::kAfterHeader || st.block == Block::kTool) { can_next = false; break; }
+        const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(j)]);
+        if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
+        if (state.stop_at_eos() && tok_->IsStop(dt)) {
+          step.stop = true;
+          can_next = false;
+          break;
+        }
+        if (dt == static_cast<g::TextRunnerToken>(draft_ids[j])) {
+          g::TextDecodeSelection sel{.stop = false, .token = dt, .piece = Piece(st.block, dt), .logprobs = std::nullopt};
+          step.selections.push_back(std::move(sel));
+          CommitToken(st, dt);
+          tentative.Accept(static_cast<sampling::TokenId>(dt));
+          ++accepted;
+          ++acc_d;
+        } else {
+          tentative.DeferSample(static_cast<sampling::TokenId>(dt));
+          break;
+        }
+      }
+      const std::int32_t raw_next =
+          (accepted - 1 < argmax_ids.size()) ? argmax_ids[accepted - 1] : -1;
+      const std::int32_t next_arg =
+          (can_next && raw_next >= 0 && st.block != Block::kAfterHeader && st.block != Block::kTool &&
+           tentative.CanSelectArgmax(static_cast<sampling::TokenId>(raw_next)))
+              ? raw_next
+              : -1;
+      engine_->CommitVerifiedFromDevice(st.session(), pos0, accepted, verify_tokens.size(), next_arg);
+      sampler.CopyDrawStateFrom(tentative);
+      if (acc_d > 0) {
+        st.consec_reject = 0;
+        st.cool_rem = 0;
+      } else {
+        ++st.consec_reject;
+      }
+      step.lookup_tokens = static_cast<std::size_t>(n_draft);
+      step.lookup_accepted_tokens = acc_d;
+      return step;
+    }
+
+    // 2. Greedy DSpark Beam Tree + Probability-Priced Dynamic Tree + Cooling
+    if (greedy_fast && dspark_tree_) {
+      const bool is_tree_probe = (force_m_ == 0 && st.ar_probe_rem == 0 && st.ar_probe_next);
+      if (force_m_ == 0 && st.ar_probe_rem > 0) {
+        --st.ar_probe_rem;
+        const auto t_a0 = std::chrono::steady_clock::now();
+        Advance(state, tok0);
+        const auto t_a1 = std::chrono::steady_clock::now();
+        if (profile_costs_) RecordCostSample(0, 0.0, std::chrono::duration<double, std::milli>(t_a1 - t_a0).count());
+        sampler.CopyDrawStateFrom(tentative);
+        g::TextDecodeStep single;
+        single.selections.push_back(std::move(sel0));
+        return single;
+      }
+
+      const int beam_steps = is_tree_probe ? std::min(max_d_cap, 3) : std::min(max_d_cap, beam_steps_);
+      std::vector<dspark::BeamNode> beam_pool;
+      const auto t_d0 = std::chrono::steady_clock::now();
+      engine_->DraftTree(st.session(), static_cast<std::int32_t>(tok0), beam_steps, beam_pool);
+      const auto t_d1 = std::chrono::steady_clock::now();
+      const double d_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+
+      const int pool_n = static_cast<int>(beam_pool.size());
+      const int max_M = std::min({1 + max_d_cap, tree_max_m_, pool_n});
+      std::vector<int> ord;
+      ord.reserve(static_cast<std::size_t>(std::max(0, pool_n - 1)));
+      for (int u = 1; u < pool_n; ++u) {
+        if (beam_pool[u].tok >= 0 && static_cast<std::size_t>(beam_pool[u].tok) < V)
+          ord.push_back(u);
+      }
+      std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+        if (beam_pool[a].cum_lp != beam_pool[b].cum_lp)
+          return beam_pool[a].cum_lp > beam_pool[b].cum_lp;
+        return a < b;
+      });
+
+      constexpr double kTArMs = 21.80;
+      const double t_draft_tree_ms = 2.65 + 0.165 * beam_steps;
+      static constexpr double kTTreeVerifyMs[13] = {
+          0.0, 21.80, 27.77, 31.31, 36.62, 42.42, 49.07, 55.10, 65.08, 68.00, 73.70, 78.00, 82.00};
+
+      int best_M = 1;
+      const int hi_M = std::min<int>(max_M, 1 + static_cast<int>(ord.size()));
+      if (force_m_ >= 2 && force_m_ <= hi_M) {
+        best_M = force_m_;
+      } else if (is_tree_probe && hi_M >= 3) {
+        best_M = 3;
+      } else if (hi_M >= 2) {
+        double best_tps = 1.0 / (t_draft_tree_ms + kTArMs);
+        double etok = 1.0;
+        for (int m = 2; m <= hi_M; ++m) {
+          const int u = ord[static_cast<std::size_t>(m - 2)];
+          const double p_u = std::min(1.0, tree_pscale_ * std::exp(tree_alpha_ * static_cast<double>(beam_pool[u].cum_lp)));
+          etok += p_u;
+          const double tps_m = etok / (t_draft_tree_ms + kTTreeVerifyMs[m]);
+          if (tps_m > best_tps) {
+            best_tps = tps_m;
+            best_M = m;
+          }
+        }
+      }
+
+      if (best_M == 1) {
+        const auto t_a0 = std::chrono::steady_clock::now();
+        Advance(state, tok0);
+        const auto t_a1 = std::chrono::steady_clock::now();
+        if (profile_costs_) RecordCostSample(1, d_ms, std::chrono::duration<double, std::milli>(t_a1 - t_a0).count());
+        if (tree_cool_ > 0) {
+          if (is_tree_probe) {
+            st.ar_probe_interval = std::min(16, st.ar_probe_interval * 2);
+            st.ar_probe_rem = st.ar_probe_interval;
+            st.ar_probe_next = true;
+          } else if (++st.consec_reject >= 2) {
+            st.ar_probe_interval = std::max(tree_cool_, 4);
+            st.ar_probe_rem = st.ar_probe_interval - 1;
+            st.ar_probe_next = true;
+          }
+        }
+        sampler.CopyDrawStateFrom(tentative);
+        g::TextDecodeStep single;
+        single.selections.push_back(std::move(sel0));
+        return single;
+      }
+      if (is_tree_probe) st.ar_probe_next = false;
+
+      std::vector<int> chosen;
+      chosen.reserve(static_cast<std::size_t>(best_M));
+      chosen.push_back(0);
+      for (int k = 0; k < best_M - 1; ++k) chosen.push_back(ord[static_cast<std::size_t>(k)]);
+      std::sort(chosen.begin(), chosen.end());
+      int pool_to_local[64];
+      std::fill(std::begin(pool_to_local), std::end(pool_to_local), -1);
+      std::vector<std::int32_t> tree_toks(static_cast<std::size_t>(best_M));
+      std::vector<int> tree_parents(static_cast<std::size_t>(best_M));
+      for (int m = 0; m < best_M; ++m) {
+        const int u = chosen[static_cast<std::size_t>(m)];
+        pool_to_local[u] = m;
+        if (m == 0) {
+          tree_toks[0] = static_cast<std::int32_t>(tok0);
+          tree_parents[0] = -1;
+        } else {
+          const int pu = beam_pool[u].parent;
+          const int pl = (pu >= 0 && pu < 64) ? pool_to_local[pu] : -1;
+          if (pl < 0 || pl >= m)
+            throw std::runtime_error("inkling2: beam tree prefix-closure invariant violated");
+          tree_toks[static_cast<std::size_t>(m)] = beam_pool[u].tok;
+          tree_parents[static_cast<std::size_t>(m)] = pl;
+        }
+      }
+
+      // Optional 4-gram branch grafting under root 0 when space permits
+      if (graft_4gram_ && force_m_ == 0 && best_M >= 2 && best_M + 2 <= max_M) {
+        std::vector<std::int32_t> g_ids;
+        const int g_max = std::min(3, max_M - best_M);
+        if (TryUnambiguousSuffix(st, static_cast<std::int32_t>(tok0), g_max, V, 4, 4, g_ids) &&
+            g_ids.size() >= 2) {
+          bool dup_root = false;
+          for (int m = 1; m < best_M; ++m) {
+            if (tree_parents[static_cast<std::size_t>(m)] == 0 &&
+                tree_toks[static_cast<std::size_t>(m)] == g_ids[0]) {
+              dup_root = true;
+              break;
+            }
+          }
+          if (!dup_root) {
+            int par = 0;
+            for (const auto gid : g_ids) {
+              const int new_idx = static_cast<int>(tree_toks.size());
+              tree_toks.push_back(gid);
+              tree_parents.push_back(par);
+              par = new_idx;
+            }
+            best_M = static_cast<int>(tree_toks.size());
+          }
+        }
+      }
+
+      bool is_linear = true;
+      for (int m = 1; m < best_M; ++m) {
+        if (tree_parents[static_cast<std::size_t>(m)] != m - 1) {
+          is_linear = false;
+          break;
+        }
+      }
+
+      g::TextDecodeStep step;
+      step.selections.push_back(std::move(sel0));
+      CommitToken(st, tok0);
+      tentative.Accept(static_cast<sampling::TokenId>(tok0));
+      std::size_t accepted = 1;
+      std::size_t acc_d = 0;
+      std::vector<std::int32_t> argmax_ids;
+      std::chrono::steady_clock::time_point t_v1;
+
+      if (is_linear && force_m_ == 0) {
+        engine_->VerifyBlockGreedy(st.session(), tree_toks, argmax_ids);
+        t_v1 = std::chrono::steady_clock::now();
+        bool can_next = true;
+        for (int j = 0; j < best_M - 1; ++j) {
+          if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+          if (st.block == Block::kAfterHeader || st.block == Block::kTool) { can_next = false; break; }
+          const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(j)]);
+          if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
+          if (state.stop_at_eos() && tok_->IsStop(dt)) {
+            step.stop = true;
+            can_next = false;
+            break;
+          }
+          if (dt == static_cast<g::TextRunnerToken>(tree_toks[static_cast<std::size_t>(j + 1)])) {
+            g::TextDecodeSelection sel{.stop = false, .token = dt, .piece = Piece(st.block, dt), .logprobs = std::nullopt};
+            step.selections.push_back(std::move(sel));
+            CommitToken(st, dt);
+            tentative.Accept(static_cast<sampling::TokenId>(dt));
+            ++accepted;
+            ++acc_d;
+          } else {
+            tentative.DeferSample(static_cast<sampling::TokenId>(dt));
+            break;
+          }
+        }
+        const std::int32_t raw_next =
+            (accepted - 1 < argmax_ids.size()) ? argmax_ids[accepted - 1] : -1;
+        const std::int32_t next_arg =
+            (can_next && raw_next >= 0 && st.block != Block::kAfterHeader && st.block != Block::kTool &&
+             tentative.CanSelectArgmax(static_cast<sampling::TokenId>(raw_next)))
+                ? raw_next
+                : -1;
+        engine_->CommitVerifiedFromDevice(st.session(), pos0, accepted, tree_toks.size(), next_arg);
+      } else {
+        engine_->VerifyTreeGreedy(st.session(), tree_toks, tree_parents, argmax_ids);
+        t_v1 = std::chrono::steady_clock::now();
+        std::vector<int> win_nodes;
+        win_nodes.reserve(static_cast<std::size_t>(best_M));
+        win_nodes.push_back(0);
+        int cur = 0;
+        bool can_next = true;
+        while (!st.answer_done && step.selections.size() < max_tokens &&
+               pos0 + accepted < max_context_ &&
+               st.block != Block::kAfterHeader && st.block != Block::kTool) {
+          const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(cur)]);
+          if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
+          if (state.stop_at_eos() && tok_->IsStop(dt)) {
+            step.stop = true;
+            can_next = false;
+            break;
+          }
+          int match_child = -1;
+          for (int m = cur + 1; m < best_M; ++m) {
+            if (tree_parents[static_cast<std::size_t>(m)] == cur &&
+                static_cast<g::TextRunnerToken>(tree_toks[static_cast<std::size_t>(m)]) == dt) {
+              match_child = m;
+              break;
+            }
+          }
+          if (match_child < 0) {
+            tentative.DeferSample(static_cast<sampling::TokenId>(dt));
+            break;
+          }
+          g::TextDecodeSelection sel{.stop = false, .token = dt, .piece = Piece(st.block, dt), .logprobs = std::nullopt};
+          step.selections.push_back(std::move(sel));
+          CommitToken(st, dt);
+          tentative.Accept(static_cast<sampling::TokenId>(dt));
+          win_nodes.push_back(match_child);
+          cur = match_child;
+          ++accepted;
+          ++acc_d;
+        }
+        const int win_last = win_nodes.back();
+        const std::int32_t raw_next =
+            (static_cast<std::size_t>(win_last) < argmax_ids.size()) ? argmax_ids[static_cast<std::size_t>(win_last)] : -1;
+        const std::int32_t next_arg =
+            (can_next && raw_next >= 0 && st.block != Block::kAfterHeader && st.block != Block::kTool &&
+             tentative.CanSelectArgmax(static_cast<sampling::TokenId>(raw_next)))
+                ? raw_next
+                : -1;
+        engine_->CommitTreeVerifiedFromDevice(st.session(), pos0, win_nodes, next_arg);
+      }
+      sampler.CopyDrawStateFrom(tentative);
+      const double v_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+      if (profile_costs_) RecordCostSample(best_M, d_ms, v_ms);
+      const double trials =
+          static_cast<double>(std::min<std::size_t>(acc_d + 1, static_cast<std::size_t>(best_M - 1)));
+      st.ewma_acc = ewma_gamma_ * st.ewma_acc + static_cast<double>(acc_d);
+      st.ewma_trials = ewma_gamma_ * st.ewma_trials + trials;
+      const double ewma_rate = st.ewma_acc / std::max(st.ewma_trials, 1e-6);
+      const bool low_ewma = (ewma_rate < tree_cool_thr_);
+      if (tree_cool_ > 0 && force_m_ == 0) {
+        if (is_tree_probe) {
+          if (acc_d == 0 || low_ewma) {
+            st.ar_probe_interval = std::min(32, st.ar_probe_interval * 2);
+            st.ar_probe_rem = st.ar_probe_interval;
+            st.ar_probe_next = true;
+          } else {
+            st.ar_probe_interval = std::max(tree_cool_, 4);
+            st.consec_reject = 0;
+          }
+        } else if (low_ewma && acc_d <= 1) {
+          st.ar_probe_interval = std::max(tree_cool_, 4);
+          st.ar_probe_rem = st.ar_probe_interval - 1;
+          st.ar_probe_next = true;
+        } else if (acc_d > 0) {
+          st.consec_reject = 0;
+          st.ar_probe_interval = std::max(tree_cool_, 4);
+        }
+      }
+      step.draft_rounds = 1;
+      step.draft_tokens = static_cast<std::size_t>(best_M - 1);
+      step.draft_accepted_tokens = acc_d;
+      if (dspark_profile_) {
+        const std::uint64_t r = prof_rounds_.fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::uint64_t d_tot =
+            prof_drafted_.fetch_add(step.draft_tokens, std::memory_order_relaxed) + step.draft_tokens;
+        const std::uint64_t a_tot =
+            prof_accepted_.fetch_add(step.draft_accepted_tokens, std::memory_order_relaxed) +
+            step.draft_accepted_tokens;
+        std::lock_guard<std::mutex> plk(prof_mutex_);
+        prof_draft_ms_ += d_ms;
+        prof_verify_ms_ += v_ms;
+        if (step.stop || (r % 32 == 0)) {
+          const double rate =
+              d_tot ? (100.0 * static_cast<double>(a_tot) / static_cast<double>(d_tot)) : 0.0;
+          std::fprintf(stderr,
+                       "inkling2 dspark-tree profile: rounds=%llu drafted=%llu accepted=%llu acc=%.1f%% avg_draft_ms=%.3f avg_verify_ms=%.3f\n",
+                       static_cast<unsigned long long>(r), static_cast<unsigned long long>(d_tot),
+                       static_cast<unsigned long long>(a_tot), rate, prof_draft_ms_ / r,
+                       prof_verify_ms_ / r);
+        }
+      }
+      return step;
+    }
+
+    // 3. Legacy / non-greedy DSpark chain path (temperature > 0 or logprobs > 0)
+    std::vector<std::int32_t> legacy_draft_ids;
+    bool is_probe = false;
+    int chosen_d = max_d_cap;
+    bool want_ar = false;
+    bool need_set_ar_window = false;
+    if (dspark_adapt_) {
+      if (st.ar_probe_rem > 0) {
+        want_ar = true;
+      } else if (st.ar_probe_next) {
+        chosen_d = std::min(2, max_d_cap);
+        is_probe = true;
+      } else {
+        chosen_d = ChooseDsparkDepth(st, max_d_cap);
+        if (chosen_d == 0) {
+          want_ar = true;
+          need_set_ar_window = true;
+        }
+      }
+    }
+
+    auto t_d0 = std::chrono::steady_clock::now();
+    auto t_d1 = t_d0;
+    const int lk_min_gram = want_ar ? 4 : 6;
+    const int lk_max_out = want_ar ? std::min(max_d_cap, 3) : max_d_cap;
+    if (lookup_enabled_ &&
+        TryLookupDraft(st, static_cast<std::int32_t>(sel0.token), lk_min_gram, lk_max_out, V,
+                       draft_ids)) {
+      used_lookup = true;
+    } else if (want_ar) {
+      if (need_set_ar_window) {
+        st.ar_probe_rem = st.ar_probe_interval - 1;
+        st.ar_probe_next = true;
+      } else {
+        --st.ar_probe_rem;
+      }
+      Advance(state, sel0.token);
+      sampler.CopyDrawStateFrom(tentative);
+      g::TextDecodeStep single;
+      single.selections.push_back(std::move(sel0));
+      return single;
+    } else {
+      if (is_probe) st.ar_probe_next = false;
+      t_d0 = std::chrono::steady_clock::now();
+      engine_->DraftTokens(st.session(), static_cast<std::int32_t>(sel0.token), chosen_d, draft_ids);
+      t_d1 = std::chrono::steady_clock::now();
+    }
+
+    const int n_draft = static_cast<int>(draft_ids.size());
+    std::vector<std::int32_t> verify_tokens;
+    verify_tokens.reserve(1 + static_cast<std::size_t>(n_draft));
+    verify_tokens.push_back(static_cast<std::int32_t>(sel0.token));
+    for (int i = 0; i < n_draft; ++i) {
+      if (draft_ids[i] < 0 || static_cast<std::size_t>(draft_ids[i]) >= V)
+        throw std::runtime_error("inkling2: speculative engine produced invalid token id");
+      verify_tokens.push_back(draft_ids[i]);
+    }
+
+    g::TextDecodeStep step;
+    std::chrono::steady_clock::time_point t_v1;
+    std::size_t acc_d = 0;
+
+    if (greedy_fast) {
+      std::vector<std::int32_t> argmax_ids;
+      engine_->VerifyBlockGreedy(st.session(), verify_tokens, argmax_ids);
+      t_v1 = std::chrono::steady_clock::now();
+
+      step.selections.push_back(std::move(sel0));
+      CommitToken(st, tok0);
+      tentative.Accept(static_cast<sampling::TokenId>(tok0));
+      std::size_t accepted = 1;
+      bool can_next = true;
+
+      for (int j = 0; j < n_draft; ++j) {
+        if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+        if (st.block == Block::kAfterHeader || st.block == Block::kTool) { can_next = false; break; }
+        const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(j)]);
+        if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
+        const bool stop = state.stop_at_eos() && tok_->IsStop(dt);
+        if (stop) {
+          step.stop = true;
+          can_next = false;
+          break;
+        }
+        if (dt == static_cast<g::TextRunnerToken>(draft_ids[j])) {
+          g::TextDecodeSelection sel{.stop = false, .token = dt, .piece = Piece(st.block, dt), .logprobs = std::nullopt};
+          step.selections.push_back(std::move(sel));
+          CommitToken(st, dt);
+          tentative.Accept(static_cast<sampling::TokenId>(dt));
+          ++accepted;
+          ++acc_d;
+        } else {
+          tentative.DeferSample(static_cast<sampling::TokenId>(dt));
+          break;
+        }
+      }
+      const std::int32_t raw_next =
+          (accepted - 1 < argmax_ids.size()) ? argmax_ids[accepted - 1] : -1;
+      const std::int32_t next_arg =
+          (can_next && raw_next >= 0 && st.block != Block::kAfterHeader && st.block != Block::kTool &&
+           tentative.CanSelectArgmax(static_cast<sampling::TokenId>(raw_next)))
+              ? raw_next
+              : -1;
+      engine_->CommitVerifiedFromDevice(st.session(), pos0, accepted, verify_tokens.size(), next_arg);
+      sampler.CopyDrawStateFrom(tentative);
+    } else {
+      std::vector<float> all_logits;
+      engine_->VerifyBlock(st.session(), verify_tokens, all_logits);
+      t_v1 = std::chrono::steady_clock::now();
+
+      step.selections.push_back(std::move(sel0));
+      CommitToken(st, tok0);
+      tentative.Accept(static_cast<sampling::TokenId>(tok0));
+      std::size_t accepted = 1;
+
+      for (int j = 0; j < n_draft; ++j) {
+        if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+        const std::span<const float> row(all_logits.data() + static_cast<std::size_t>(j) * V, V);
+        auto sel = SelectFromLogits(st, row, state.stop_at_eos(), tentative);
+        if (sel.stop) {
+          step.stop = true;
+          step.terminal_logprobs = std::move(sel.logprobs);
+          break;
+        }
+        if (sel.token == static_cast<g::TextRunnerToken>(draft_ids[j])) {
+          const g::TextRunnerToken dt = sel.token;
+          step.selections.push_back(std::move(sel));
+          CommitToken(st, dt);
+          tentative.Accept(static_cast<sampling::TokenId>(dt));
+          ++accepted;
+          ++acc_d;
+        } else {
+          tentative.DeferSample(static_cast<sampling::TokenId>(sel.token));
+          break;
+        }
+      }
+      engine_->CommitVerified(st.session(), pos0, accepted, verify_tokens.size(),
+                              all_logits.data() + (accepted - 1) * V);
+      sampler.CopyDrawStateFrom(tentative);
+    }
+
+    if (used_lookup) {
+      step.lookup_tokens = static_cast<std::size_t>(n_draft);
+      step.lookup_accepted_tokens = acc_d;
+    } else {
+      step.draft_rounds = 1;
+      step.draft_tokens = static_cast<std::size_t>(n_draft);
+      step.draft_accepted_tokens = acc_d;
+      if (dspark_adapt_) {
+        const double trials =
+            static_cast<double>(std::min<std::size_t>(acc_d + 1, static_cast<std::size_t>(n_draft)));
+        st.ewma_acc = ewma_gamma_ * st.ewma_acc + static_cast<double>(acc_d);
+        st.ewma_trials = ewma_gamma_ * st.ewma_trials + trials;
+        if (is_probe) {
+          if (acc_d == 0 || ChooseDsparkDepth(st, max_d_cap) == 0) {
+            st.ar_probe_interval = std::min(32, st.ar_probe_interval * 2);
+            st.ar_probe_rem = st.ar_probe_interval;
+            st.ar_probe_next = true;
+          } else {
+            st.ar_probe_interval = 8;
+          }
+        }
+      }
+      if (dspark_profile_) {
+        const double d_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+        const double v_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+        const std::uint64_t r = prof_rounds_.fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::uint64_t d_tot =
+            prof_drafted_.fetch_add(step.draft_tokens, std::memory_order_relaxed) + step.draft_tokens;
+        const std::uint64_t a_tot =
+            prof_accepted_.fetch_add(step.draft_accepted_tokens, std::memory_order_relaxed) +
+            step.draft_accepted_tokens;
+        std::lock_guard<std::mutex> plk(prof_mutex_);
+        prof_draft_ms_ += d_ms;
+        prof_verify_ms_ += v_ms;
+        if (step.stop || (r % 32 == 0)) {
+          const double rate =
+              d_tot ? (100.0 * static_cast<double>(a_tot) / static_cast<double>(d_tot)) : 0.0;
+          std::fprintf(stderr,
+                       "inkling2 dspark profile: rounds=%llu drafted=%llu accepted=%llu acc=%.1f%% avg_draft_ms=%.3f avg_verify_ms=%.3f\n",
+                       static_cast<unsigned long long>(r), static_cast<unsigned long long>(d_tot),
+                       static_cast<unsigned long long>(a_tot), rate, prof_draft_ms_ / r,
+                       prof_verify_ms_ / r);
+        }
+      }
+    }
+    return step;
   }
   void Advance(g::TextRunnerState& state, g::TextRunnerToken token) const override {
     auto& st = Require(state);
@@ -526,6 +1219,9 @@ public:
     CommitToken(st, token);
   }
   void CommitToken(Inkling2State& st, g::TextRunnerToken token) const {
+    st.history_tokens.push_back(static_cast<std::int32_t>(token));
+    if (st.history_tokens.size() > 16384)
+      st.history_tokens.erase(st.history_tokens.begin(), st.history_tokens.begin() + 8192);
     if (st.answer_only && st.block == Block::kText && token == t_end_message_) st.answer_done = true;
     if (token == t_header_) st.call_prefix.clear();
     else if ((st.block == Block::kAfterHeader || st.block == Block::kTool) && token != t_invoke_)
@@ -611,6 +1307,181 @@ private:
   std::unique_ptr<vision::VisionEncoder> vision_;
   std::string vision_identity_;
   mutable std::mutex vision_mutex_;
+  static bool TryLookupDraft(const Inkling2State& st, std::int32_t sel0_id, int min_gram,
+                             int max_out, std::size_t V, std::vector<std::int32_t>& out_ids) {
+    const auto& h = st.history_tokens;
+    const std::size_t n = h.size();
+    const std::size_t mg = static_cast<std::size_t>(min_gram);
+    if (min_gram < 2 || max_out < 2 || n < mg + 2) return false;
+    const std::size_t lo = (n > 8192) ? (n - 8192) : 0;
+    const std::size_t q_off = n - (mg - 1);
+    for (std::size_t idx = n - mg - 2;; --idx) {
+      if (h[idx + mg - 1] == sel0_id) {
+        bool match = true;
+        for (std::size_t k = 0; k < mg - 1; ++k) {
+          if (h[idx + k] != h[q_off + k]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          const int cnt = std::min<int>(static_cast<int>(n - (idx + mg)), max_out);
+          bool ok = (cnt >= 2);
+          out_ids.resize(static_cast<std::size_t>(cnt));
+          for (int k = 0; k < cnt && ok; ++k) {
+            const std::int32_t id = h[idx + mg + static_cast<std::size_t>(k)];
+            if (id < 0 || static_cast<std::size_t>(id) >= V) ok = false;
+            out_ids[static_cast<std::size_t>(k)] = id;
+          }
+          if (ok) return true;
+        }
+      }
+      if (idx == lo) break;
+    }
+    out_ids.clear();
+    return false;
+  }
+
+  static int ChooseDsparkDepth(const Inkling2State& st, int max_d_cap) {
+    constexpr double kTArMs = 21.505;
+    constexpr double kTRoundMs[6] = {0.0, 30.137, 34.976, 40.363, 45.960, 53.198};
+    const double p = std::clamp(st.ewma_acc / std::max(st.ewma_trials, 1e-6), 0.0, 0.98);
+    const double tps_ar = 1.0 / kTArMs;
+    int best_d = 0;
+    double best_tps = tps_ar * 1.02;
+    const int hi = std::min(max_d_cap, 5);
+    double p_pow = 1.0;
+    double etok = 1.0;
+    for (int d = 1; d <= hi; ++d) {
+      p_pow *= p;
+      etok += p_pow;
+      const double tps_d = etok / kTRoundMs[d];
+      if (tps_d > best_tps) {
+        best_tps = tps_d;
+        best_d = d;
+      }
+    }
+    return best_d;
+  }
+
+  static bool TryUnambiguousSuffix(const Inkling2State& st, std::int32_t sel0_id, int max_out,
+                                   std::size_t V, int max_gram, int min_gram,
+                                   std::vector<std::int32_t>& out_ids, int min_matches = 2) {
+    out_ids.clear();
+    const auto& h = st.history_tokens;
+    const std::size_t n = h.size();
+    if (max_out < 2 || n < static_cast<std::size_t>(min_gram) + 2) return false;
+    const std::size_t lo = (n > 8192) ? (n - 8192) : 0;
+    std::vector<std::size_t> matches;
+    for (int g = max_gram; g >= min_gram; --g) {
+      if (g <= 5 && n < 64 && max_gram > g) continue;
+      const std::size_t gg = static_cast<std::size_t>(g);
+      if (n < gg + 2) continue;
+      matches.clear();
+      const std::size_t q_off = n - (gg - 1);
+      for (std::size_t idx = n - gg - 1;; --idx) {
+        if (h[idx + gg - 1] == sel0_id && idx + gg < n) {
+          bool ok = true;
+          for (std::size_t k = 0; k < gg - 1; ++k) {
+            if (h[idx + k] != h[q_off + k]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) matches.push_back(idx + gg);
+        }
+        if (idx == lo) break;
+      }
+      if (!matches.empty()) {
+        if (g < 8 && static_cast<int>(matches.size()) < min_matches) continue;
+        break;
+      }
+    }
+    if (matches.empty()) return false;
+    for (int k = 0; k < max_out; ++k) {
+      std::int32_t agreed = -1;
+      for (const std::size_t mp : matches) {
+        if (mp + static_cast<std::size_t>(k) >= n) {
+          agreed = -1;
+          break;
+        }
+        const std::int32_t t = h[mp + static_cast<std::size_t>(k)];
+        if (t < 0 || static_cast<std::size_t>(t) >= V) {
+          agreed = -1;
+          break;
+        }
+        if (agreed < 0) agreed = t;
+        else if (agreed != t) {
+          agreed = -2;
+          break;
+        }
+      }
+      if (agreed < 0) break;
+      out_ids.push_back(agreed);
+    }
+    if (static_cast<int>(out_ids.size()) < 2) {
+      out_ids.clear();
+      return false;
+    }
+    return true;
+  }
+
+  void RecordCostSample(int m, double d_ms, double v_ms) const {
+    std::lock_guard<std::mutex> lk(cost_mutex_);
+    const int seq = ++cost_seq_;
+    if (seq <= 16) return;  // skip graph-capture warmup steps
+    if (m >= 1 && d_ms > 0.0) {
+      cost_draft_sum_ += d_ms;
+      ++cost_draft_cnt_;
+    }
+    if (m >= 0 && m <= 12) {
+      cost_v_sum_[m] += v_ms;
+      ++cost_v_cnt_[m];
+    }
+    if (seq % 64 == 0) {
+      const double avg_d = cost_draft_cnt_ ? (cost_draft_sum_ / cost_draft_cnt_) : 0.0;
+      std::fprintf(stderr, "inkling2 cost_profile: steps=%d draft_tree_ms=%.3f(%d)", seq, avg_d,
+                   cost_draft_cnt_);
+      for (int mm = 0; mm <= 12; ++mm) {
+        if (cost_v_cnt_[mm] > 0)
+          std::fprintf(stderr, " M%d=%.3f(%d)", mm, cost_v_sum_[mm] / cost_v_cnt_[mm], cost_v_cnt_[mm]);
+      }
+      std::fprintf(stderr, "\n");
+    }
+  }
+
+  std::uint32_t max_draft_tokens_{5};
+  bool dspark_tree_{true};
+  bool suffix_fast_{false};
+  int suffix_max_d_{9};
+  int tree_max_m_{6};
+  double tree_alpha_{1.30};
+  int tree_cool_{6};
+  int beam_steps_{3};
+  double tree_pscale_{0.70};
+  int suffix_min_gram_{6};
+  double tree_cool_thr_{0.23};
+  int suffix_min_matches_{2};
+  bool graft_4gram_{false};
+  int force_m_{0};
+  bool profile_costs_{false};
+  mutable std::mutex cost_mutex_;
+  mutable int cost_seq_{0};
+  mutable double cost_draft_sum_{0.0};
+  mutable int cost_draft_cnt_{0};
+  mutable double cost_v_sum_[13]{};
+  mutable int cost_v_cnt_[13]{};
+  bool dspark_adapt_{true};
+  bool lookup_enabled_{false};
+  bool dspark_profile_{false};
+  bool gpu_argmax_{true};
+  double ewma_gamma_{0.78};
+  mutable std::atomic<std::uint64_t> prof_rounds_{0};
+  mutable std::atomic<std::uint64_t> prof_drafted_{0};
+  mutable std::atomic<std::uint64_t> prof_accepted_{0};
+  mutable std::mutex prof_mutex_;
+  mutable double prof_draft_ms_{0.0};
+  mutable double prof_verify_ms_{0.0};
   mutable hipStream_t vision_stream_ = nullptr;
   g::TextRunnerToken t_header_{}, t_text_{}, t_thinking_{}, t_end_message_{}, t_invoke_{};
 };
@@ -659,7 +1530,11 @@ cache::Identity BuildIdentity(const ext::TextRunnerOptions& options, const Engin
      << "numerics=ubatch:" << engine.ubatch() << " softcap:" << c.logit_softcap
      << " log_scale:" << c.log_scale_floor << '/' << c.log_scale_alpha << " rms_eps:" << c.rms_eps
      << '\n'
-     << "adapters=none\nspeculative=none\n";
+     << "adapters=none\n";
+  if (engine.has_dspark())
+    id << "speculative=dspark:" << engine.dspark()->fingerprint() << '\n';
+  else
+    id << "speculative=none\n";
   // Debug switches that change the numerics of the computed state: a checkpoint written under one
   // setting must not be restored under another.
   id << "switches=";
@@ -691,8 +1566,13 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(const ext::TextRu
       }
       reader = std::move(opened);
     }
-    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled) {
-      if (error) *error = "inkling2: speculative decoding is not supported by this extension";
+    const bool use_dspark = options.speculative.backend == ext::TextSpeculativeBackend::kDSpark;
+    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled && !use_dspark) {
+      if (error) *error = "inkling2: only DSpark speculative decoding (--speculative dspark) is supported";
+      return nullptr;
+    }
+    if (use_dspark && options.speculative.draft_model_path.empty()) {
+      if (error) *error = "inkling2: --speculative dspark requires --dspark-model";
       return nullptr;
     }
     const std::uint32_t max_context = options.max_context ? options.max_context : 32768;
@@ -704,6 +1584,10 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(const ext::TextRu
     }
     auto engine = Engine::Create(reader, max_context, &why);
     if (!engine) {
+      if (error) *error = why;
+      return nullptr;
+    }
+    if (use_dspark && !engine->AttachDspark(options.speculative.draft_model_path, &why)) {
       if (error) *error = why;
       return nullptr;
     }
@@ -739,7 +1623,7 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(const ext::TextRu
     }
     return std::make_shared<Inkling2Runner>(std::shared_ptr<Engine>(std::move(engine)), std::move(tok),
                                             max_context, identity, durable, std::move(vision),
-                                            std::move(vision_identity));
+                                            std::move(vision_identity), options.speculative.max_draft_tokens);
   } catch (const std::exception& e) {
     if (error) *error = std::string("inkling2: ") + e.what();
     return nullptr;

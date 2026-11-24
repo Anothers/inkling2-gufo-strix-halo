@@ -326,6 +326,186 @@ __global__ void rmsnorm_k(const float* __restrict__ x, int ldx, const float* __r
   for (int i = threadIdx.x; i < dim; i += blockDim.x) orow[i] = xr[i] * inv * (w ? w[i] : 1.0f);
 }
 
+__global__ void __launch_bounds__(256)
+    k_mix_exact_2304(MixStates st, const float* __restrict__ query, int nq, float* __restrict__ out,
+                     float eps) {
+  constexpr int dim = 2304;
+  const int t = blockIdx.x;
+  const int wid = threadIdx.x / kWave, lane = threadIdx.x % kWave;
+  __shared__ float inv[8];
+  __shared__ float score[4][8];
+  if (wid < st.n) {
+    const float* xr = st.ptr[wid] + static_cast<size_t>(t) * dim;
+    float ss = 0.f;
+    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+    const float* q0 = query;
+    const float* q1 = (nq > 1) ? query + dim : query;
+    const float* q2 = (nq > 2) ? query + 2 * dim : query;
+    const float* q3 = (nq > 3) ? query + 3 * dim : query;
+    for (int i = lane; i < dim; i += kWave) {
+      const float xv = xr[i];
+      ss += xv * xv;
+      d0 += q0[i] * xv;
+      if (nq > 1) d1 += q1[i] * xv;
+      if (nq > 2) d2 += q2[i] * xv;
+      if (nq > 3) d3 += q3[i] * xv;
+    }
+    ss = wave_sum(ss);
+    d0 = wave_sum(d0);
+    if (nq > 1) d1 = wave_sum(d1);
+    if (nq > 2) d2 = wave_sum(d2);
+    if (nq > 3) d3 = wave_sum(d3);
+    if (lane == 0) {
+      const float iv = rsqrtf(ss / static_cast<float>(dim) + eps);
+      const float id = rsqrtf(static_cast<float>(dim));
+      inv[wid] = iv;
+      score[0][wid] = d0 * iv * id;
+      if (nq > 1) score[1][wid] = d1 * iv * id;
+      if (nq > 2) score[2][wid] = d2 * iv * id;
+      if (nq > 3) score[3][wid] = d3 * iv * id;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < static_cast<unsigned>(nq)) {
+    const int q = threadIdx.x;
+    float m = -INFINITY;
+    for (int j = 0; j < st.n; ++j) m = fmaxf(m, score[q][j]);
+    float z = 0.f;
+    for (int j = 0; j < st.n; ++j) {
+      score[q][j] = expf(score[q][j] - m);
+      z += score[q][j];
+    }
+    for (int j = 0; j < st.n; ++j) score[q][j] /= z;
+  }
+  __syncthreads();
+  for (int i4 = threadIdx.x * 4; i4 < dim; i4 += 1024) {
+    float4 a0 = {0.f, 0.f, 0.f, 0.f};
+    float4 a1 = {0.f, 0.f, 0.f, 0.f};
+    float4 a2 = {0.f, 0.f, 0.f, 0.f};
+    float4 a3 = {0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < st.n; ++j) {
+      const float4 xv = *reinterpret_cast<const float4*>(st.ptr[j] + static_cast<size_t>(t) * dim + i4);
+      const float iv = inv[j];
+      const float w0 = score[0][j] * iv;
+      a0.x += w0 * xv.x; a0.y += w0 * xv.y; a0.z += w0 * xv.z; a0.w += w0 * xv.w;
+      if (nq > 1) {
+        const float w1 = score[1][j] * iv;
+        a1.x += w1 * xv.x; a1.y += w1 * xv.y; a1.z += w1 * xv.z; a1.w += w1 * xv.w;
+      }
+      if (nq > 2) {
+        const float w2 = score[2][j] * iv;
+        a2.x += w2 * xv.x; a2.y += w2 * xv.y; a2.z += w2 * xv.z; a2.w += w2 * xv.w;
+      }
+      if (nq > 3) {
+        const float w3 = score[3][j] * iv;
+        a3.x += w3 * xv.x; a3.y += w3 * xv.y; a3.z += w3 * xv.z; a3.w += w3 * xv.w;
+      }
+    }
+    *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * nq + 0) * dim + i4) = a0;
+    if (nq > 1) *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * nq + 1) * dim + i4) = a1;
+    if (nq > 2) *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * nq + 2) * dim + i4) = a2;
+    if (nq > 3) *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * nq + 3) * dim + i4) = a3;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    k_mix_exact_2304_2t(MixStates st, const float* __restrict__ query, int nq, int t_count,
+                        float* __restrict__ out, float eps) {
+  constexpr int dim = 2304;
+  const int t0 = blockIdx.x * 2;
+  const int wid = threadIdx.x / kWave, lane = threadIdx.x % kWave;
+  __shared__ float inv[2][8];
+  __shared__ float score[2][4][8];
+  const float* q0 = query;
+  const float* q1 = (nq > 1) ? query + dim : query;
+  const float* q2 = (nq > 2) ? query + 2 * dim : query;
+  const float* q3 = (nq > 3) ? query + 3 * dim : query;
+  auto eval_wave = [&](int m, int s_idx) __attribute__((always_inline)) {
+    const int t = t0 + m;
+    const float* xr = st.ptr[s_idx] + static_cast<size_t>(t) * dim;
+    float ss = 0.f;
+    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+    for (int i = lane; i < dim; i += kWave) {
+      const float xv = xr[i];
+      ss += xv * xv;
+      d0 += q0[i] * xv;
+      if (nq > 1) d1 += q1[i] * xv;
+      if (nq > 2) d2 += q2[i] * xv;
+      if (nq > 3) d3 += q3[i] * xv;
+    }
+    ss = wave_sum(ss);
+    d0 = wave_sum(d0);
+    if (nq > 1) d1 = wave_sum(d1);
+    if (nq > 2) d2 = wave_sum(d2);
+    if (nq > 3) d3 = wave_sum(d3);
+    if (lane == 0) {
+      const float iv = rsqrtf(ss / static_cast<float>(dim) + eps);
+      const float id = rsqrtf(static_cast<float>(dim));
+      inv[m][s_idx] = iv;
+      score[m][0][s_idx] = d0 * iv * id;
+      if (nq > 1) score[m][1][s_idx] = d1 * iv * id;
+      if (nq > 2) score[m][2][s_idx] = d2 * iv * id;
+      if (nq > 3) score[m][3][s_idx] = d3 * iv * id;
+    }
+  };
+  if (st.n <= 4 && t0 + 1 < t_count) {
+    const int m = wid >> 2, s_idx = wid & 3;
+    if (s_idx < st.n) eval_wave(m, s_idx);
+  } else {
+    for (int m = 0; m < 2; ++m) {
+      if (t0 + m < t_count && wid < st.n) eval_wave(m, wid);
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < static_cast<unsigned>(2 * nq)) {
+    const int m = static_cast<int>(threadIdx.x) / nq;
+    const int q = static_cast<int>(threadIdx.x) % nq;
+    if (t0 + m < t_count) {
+      float mx = -INFINITY;
+      for (int j = 0; j < st.n; ++j) mx = fmaxf(mx, score[m][q][j]);
+      float z = 0.f;
+      for (int j = 0; j < st.n; ++j) {
+        score[m][q][j] = expf(score[m][q][j] - mx);
+        z += score[m][q][j];
+      }
+      for (int j = 0; j < st.n; ++j) score[m][q][j] /= z;
+    }
+  }
+  __syncthreads();
+  const int m = threadIdx.x >> 7, tid128 = threadIdx.x & 127;
+  const int t = t0 + m;
+  if (t < t_count) {
+    for (int i4 = tid128 * 4; i4 < dim; i4 += 512) {
+      float4 a0 = {0.f, 0.f, 0.f, 0.f};
+      float4 a1 = {0.f, 0.f, 0.f, 0.f};
+      float4 a2 = {0.f, 0.f, 0.f, 0.f};
+      float4 a3 = {0.f, 0.f, 0.f, 0.f};
+      for (int j = 0; j < st.n; ++j) {
+        const float4 xv = *reinterpret_cast<const float4*>(st.ptr[j] + static_cast<size_t>(t) * dim + i4);
+        const float iv = inv[m][j];
+        const float w0 = score[m][0][j] * iv;
+        a0.x += w0 * xv.x; a0.y += w0 * xv.y; a0.z += w0 * xv.z; a0.w += w0 * xv.w;
+        if (nq > 1) {
+          const float w1 = score[m][1][j] * iv;
+          a1.x += w1 * xv.x; a1.y += w1 * xv.y; a1.z += w1 * xv.z; a1.w += w1 * xv.w;
+        }
+        if (nq > 2) {
+          const float w2 = score[m][2][j] * iv;
+          a2.x += w2 * xv.x; a2.y += w2 * xv.y; a2.z += w2 * xv.z; a2.w += w2 * xv.w;
+        }
+        if (nq > 3) {
+          const float w3 = score[m][3][j] * iv;
+          a3.x += w3 * xv.x; a3.y += w3 * xv.y; a3.z += w3 * xv.z; a3.w += w3 * xv.w;
+        }
+      }
+      *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * nq + 0) * dim + i4) = a0;
+      if (nq > 1) *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * nq + 1) * dim + i4) = a1;
+      if (nq > 2) *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * nq + 2) * dim + i4) = a2;
+      if (nq > 3) *reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * nq + 3) * dim + i4) = a3;
+    }
+  }
+}
+
 __global__ void mix_k(MixStates st, const float* __restrict__ query, int nq, int dim,
                       float* __restrict__ out, float eps) {
   const int t = blockIdx.x;
@@ -666,10 +846,25 @@ void RmsNorm(hipStream_t s, const float* x, int ldx, const float* w, float* out,
   Check(hipGetLastError(), "rmsnorm");
 }
 
+static int FastMixKMode() {
+  static const int v = []() {
+    const char* s = std::getenv("INKLING2_FAST_MIX_K");
+    return s ? std::atoi(s) : 1;
+  }();
+  return v;
+}
+
 void Mix(hipStream_t s, const MixStates& states, const float* query, int nq, int dim, int t_count,
          float* out, float eps) {
   if (nq > 4 || states.n > 8) throw std::runtime_error("inkling2: mix too large");
-  mix_k<<<t_count, 256, 0, s>>>(states, query, nq, dim, out, eps);
+  const int mode = (dim == 2304 && t_count > 1) ? FastMixKMode() : 0;
+  if (mode == 2) {
+    k_mix_exact_2304<<<t_count, 256, 0, s>>>(states, query, nq, out, eps);
+  } else if (mode != 0) {
+    k_mix_exact_2304_2t<<<(t_count + 1) / 2, 256, 0, s>>>(states, query, nq, t_count, out, eps);
+  } else {
+    mix_k<<<t_count, 256, 0, s>>>(states, query, nq, dim, out, eps);
+  }
   Check(hipGetLastError(), "mix");
 }
 

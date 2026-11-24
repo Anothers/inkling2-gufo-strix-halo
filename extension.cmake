@@ -31,6 +31,7 @@ gufo_extension_target(
   NAME gufo_inkling2_hip
   SOURCES
     src/engine.cpp
+    src/dspark.cpp
     src/state_layout.cpp
     src/cache_adapter.cpp
     src/runner.cpp
@@ -43,8 +44,12 @@ gufo_extension_target(
     gufo_ext_core
     gufo_ext_hip
 )
+if(TARGET gufo_inkling2)
+  target_compile_options(gufo_inkling2 PRIVATE -O3 -g0)
+endif()
 if(TARGET gufo_inkling2_hip)
-  gufo_extension_hip_sources(gufo_inkling2_hip SOURCES src/hip/kernels.hip src/hip/fast.hip src/vision/vision_encoder.hip)
+  target_compile_options(gufo_inkling2_hip PRIVATE -O3 -g0)
+  gufo_extension_hip_sources(gufo_inkling2_hip SOURCES src/hip/kernels.hip src/hip/fast.hip src/hip/dspark_kernels.hip src/vision/vision_encoder.hip)
 endif()
 
 # GPU tools (test role: built only with BUILD_TESTING=ON and HIP).

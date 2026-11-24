@@ -170,6 +170,8 @@ void SessionStateAccess::ConvVisitIn(Session& s, std::uint32_t visit, std::size_
 }
 void SessionStateAccess::SetFrontier(Session& s, std::size_t position, const float* logits,
                                      std::size_t n) {
+  if (position == 0) s.dspark_synced_pos_ = 0;
+  else if (position != s.dspark_synced_pos_) s.InvalidateDspark();
   s.pos_ = position;
   if (logits != nullptr)
     s.logits_.assign(logits, logits + n);

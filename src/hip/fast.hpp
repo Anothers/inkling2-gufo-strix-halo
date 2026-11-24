@@ -66,8 +66,45 @@ void MoeDown(hipStream_t s, int fmt, const void* w, const float* escale, const f
              const int* ids, const float* wts, float* y, int d, int nb = 1);
 /// Same maths with one block row per (token, expert) pair: yp [nb][8][d] weighted partial outputs that the next
 /// ConvResid adds in slot order (ConvResidArgs::nsum = 8). Smaller blocks (one expert's activations to quantise).
+
 void MoeDownE(hipStream_t s, int fmt, const void* w, const float* escale, const float* a, const int* ids,
               const float* wts, float* yp, int d, int nb = 1);
+
+struct CoalGroup {
+  int e;
+  int cnt;
+  int p_idx[4];
+  float w[4];
+};
+void BuildMoeCoal(hipStream_t s, const int* ids, const float* wts, int n, CoalGroup* out);
+void MoeGuCoal(hipStream_t s, int fmt, const void* w, const float* escale, const float* x,
+               const CoalGroup* coal, float* a, int ff, float beta, float lb, int nb);
+void MoeDownECoal(hipStream_t s, int fmt, const void* w, const float* escale, const float* a,
+                  const CoalGroup* coal, float* yp, int d, int nb);
+
+void QuantRows(hipStream_t s, int k, int fmt, const float* x, int n_rows, void* out_aq, float* out_asc);
+void MoeGuPreq(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
+               const float* asc, const int* ids, float* a, int ff, float beta, float lb, int nb);
+void MoeDownEPreq(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
+                  const float* asc, const int* ids, const float* wts, float* yp, int d, int nb);
+
+struct DupGroup {
+  int e;
+  int cnt;
+  int p0, p1, p2, p3;
+  float w0, w1, w2, w3;
+};
+void BuildMoeSplit(hipStream_t s, const int* ids, const float* wts, int n, int* solo, DupGroup* dup);
+void MoeGuSolo(hipStream_t s, int fmt, const void* w, const float* escale, const float* x,
+               const int* ids, const int* solo, float* a, int ff, float beta, float lb, int nb);
+void MoeGuDup(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
+              const float* asc, const DupGroup* dup, float* a, int ff, float beta, float lb, int nb);
+void MoeDownESolo(hipStream_t s, int fmt, const void* w, const float* escale, const float* a,
+                  const int* ids, const float* wts, const int* solo, float* yp, int d, int nb);
+void MoeDownEDup(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
+                 const float* asc, const DupGroup* dup, float* yp, int d, int nb);
+void ArgmaxRows(hipStream_t s, const float* logits, int n_rows, int V, float* tmp_v, int* tmp_i,
+                int* out_ids);
 
 // ------------------------------------------------------------------ small fused ops
 /// out = (x conv-history) conv; block != null: blk = cur, cur = conv; else cur = cur + conv.
@@ -84,6 +121,12 @@ struct ConvResidArgs {
 /// Batched (nb tokens): x, cur, blk are [nb][2304]; token b uses slot[b * 48].
 void ConvResid(hipStream_t s, const ConvResidArgs& a, int nb = 1);
 
+/// Sequential single-session ConvResid / KvPrep for `nb` consecutive tokens starting at pos0.
+/// Writes per-token post-step history into `snap_base` ([nb][48][6656][3]) for partial-accept rollback.
+void ConvResidSeq(hipStream_t s, const ConvResidArgs& a, int nb, float* snap_base, int snap_slot_idx);
+void RestoreConvSnap(hipStream_t s, const SlotEntry* slots48, const float* snap_src);
+
+
 /// Attention-residual mix: states (<= 8 vectors of 2304) RMS-normalised, softmax of
 /// query . state / sqrt(2304), out[q] = sum_j p_j S_j / rms_j. One block per query row.
 struct MixJob {
@@ -98,6 +141,7 @@ struct MixJob {
   int has_cr;          // nq == 1 only: apply `cr` (post-conv + residual of the previous op) first
   ConvResidArgs cr;
   int ostride = 0;     // token stride of `out` (0: nq * 2304); decode batches
+  void* outq16[4] = {};  // optional FP16 mirror of outq[q] (prefill only)
 };
 void Mix(hipStream_t s, const MixJob& j, float eps);
 
@@ -152,6 +196,7 @@ struct KvPrepArgs {
   int ld = 0, ldd = 0;  // token strides of k / v and of dk / dv (decode batches); slot advances 48 entries per token
 };
 void KvPrep(hipStream_t s, const KvPrepArgs& a, int nb = 1);
+void KvPrepSeq(hipStream_t s, const KvPrepArgs& a, int nb, float* snap_base, int snap_slot_idx);
 
 struct AttnArgs {
   const SlotEntry* slot;
@@ -174,6 +219,27 @@ struct AttnArgs {
   int ws_tok = 0;  // token stride of ws_m / ws_l (floats); ws_o is ws_tok * 128
 };
 void AttnDecode(hipStream_t s, const AttnArgs& a, int nb = 1);
+void AttnDecodeSeq(hipStream_t s, const AttnArgs& a, int nb);
+
+struct TreeVerifyMeta {
+  int pos[12];
+  int depth[12];
+  int anc3[12][3];        // [0]=parent, [1]=grandparent, [2]=great-grandparent (<0 => slot conv lag)
+  int anc_by_dep[12][12]; // anc_by_dep[m][dep] = node index of ancestor at depth `dep`
+  int pos0;
+};
+struct WinCommitArgs {
+  int n_acc;
+  int pos0;
+  int win_nodes[12];
+};
+void KvPrepTree(hipStream_t s, const KvPrepArgs& a, int nb, const TreeVerifyMeta* meta,
+                float* rec_base, int slot_idx);
+void ConvResidTree(hipStream_t s, const ConvResidArgs& a, int nb, float* conv_in_ws,
+                   const TreeVerifyMeta* meta, float* rec_base, int slot_idx);
+void AttnDecodeTree(hipStream_t s, const AttnArgs& a, int nb, const TreeVerifyMeta* meta);
+void CommitTreeWin(hipStream_t s, const SlotEntry* slots48, const float* rec_base,
+                   const WinCommitArgs& w, float* const dst_taps[4], const float* const src_taps[4]);
 
 /// Touches up to 6 byte ranges with plain loads (grid x 256 threads) so that the data is resident in the
 /// memory-side cache (MALL) when the next GEMV streams it. `sink` is a scratch float (never changes).
@@ -196,15 +262,49 @@ struct GemmItems {  // work-item list for a dense GEMM over T tokens (built on t
   const int* item_n;
   int max_items;
 };
-struct MoeWs {  // device scratch of the expert grouping
-  int *cnt, *goff, *fill, *nitems, *item_e, *item_start, *item_n, *postok, *pair;
+struct MoeWs {  // device scratch of the expert grouping (multi-tile BN=64/32/16)
+  int *cnt, *goff, *fill;
+  int *nitems, *item_e, *item_start, *item_n;
+  int *nitems32, *item_e32, *item_start32, *item_n32;
+  int *nitems16, *item_e16, *item_start16, *item_n16;
+  int *postok, *pair;
   float* posw;
 };
+struct DenseProjJob {
+  const void* w;
+  float* out;
+  int m;  // rows, multiple of 64
+};
+struct DenseMultiSpec {
+  const void* w[5];
+  float* out[5];
+  int m[5];
+  int cum_rgn[6];
+  int n;
+  int tot_rgn;
+};
 void CvtF16(hipStream_t s, const float* x, void* h, size_t n);
+struct RmsF16Job {
+  const float* x;
+  int ldx;
+  const float* w;
+  float* out_f32;
+  void* out_f16;
+};
+/// Exact 0-ULP multi-job RMSNorm (K = 2304) producing optional F32 and FP16 outputs in one pass.
+void RmsNormExactF16(hipStream_t s, const RmsF16Job* jobs, int njobs, int T, float eps);
 /// out[t][r] = W[r] . x[t] (Q8_0, K 2304 or 3072, m % 64 == 0); activations f16 [T][k].
 void GemmDense(hipStream_t s, const void* w, int m, int k, const void* ah, float* out,
                const GemmItems& it);
+/// Direct contiguous dense Q8_0 WMMA GEMM without host-built GemmItems (`n >= 1`, `m % 64 == 0`).
+void GemmQ8Direct(hipStream_t s, const void* w, int m, int k, const void* ah, float* out, int n);
+/// Fused multi-matrix Q8_0 WMMA GEMM sharing activation `ah[ntok][k]` (m_i % 64 == 0, n_jobs <= 5).
+void GemmDenseMulti(hipStream_t s, const DenseProjJob* jobs, int njobs, int k, const void* ah, int ntok);
+/// Exact 0-ULP Q8_0 matrix-vector product + softcap for n = 1 final prefill logits (`k <= 3072`).
+void GemvQ8ExactSoftcap(hipStream_t s, const void* w, int m, int k, const float* x, float* out,
+                        float softcap);
 /// Groups the p = T*8 (token, slot) pairs by expert into work items of `tile` tokens.
+int MoeTilePref();
 void MoeRoute(hipStream_t s, const int* ids, const float* wts, int p, int tile, const MoeWs& ws);
 void MoeGuPrefill(hipStream_t s, int fmt, int tile, const void* w, const float* escale, const void* ah,
                   void* act16, const MoeWs& ws, int max_items, float beta, float lb, int ff);
@@ -212,11 +312,11 @@ void MoeGuPrefill(hipStream_t s, int fmt, int tile, const void* w, const float* 
 /// `pairs`: scratch of ntok * 8 * d floats.
 void MoeDownPrefill(hipStream_t s, int fmt, int tile, const void* w, const float* escale,
                     const void* act16, float* y, float* pairs, int ntok, const MoeWs& ws, int max_items,
-                    int d);
+                    int d, bool sum_pairs = true);
 
 struct PrefillAttn {
   int n, pos0, cap, swa;
-  const float *k, *v;      // [n][1024] post-conv
+  const float *k, *v;      // [n][1024] post-conv (or raw Kb/Vb when fuse_kv_conv == 1)
   const float *q, *r;      // [n][24][128], [n][24][16] raw
   const float *qscale, *rclip;
   void *kc, *vc;           // f16 caches
@@ -226,9 +326,20 @@ struct PrefillAttn {
   const float *sink, *gate;
   float* out;              // [n][24][128]
   float qk_thr, r_thr, eps, tau_floor, tau_alpha;
+  // Optional fused ShortConv4 + state update + kv_write (0-ULP)
+  const float *wk = nullptr, *wv = nullptr, *dk = nullptr, *dv = nullptr;
+  float *cs_k = nullptr, *cs_v = nullptr;
+  float conv_scale = 0.f;
+  int fuse_kv_conv = 0;
 };
-/// kv_write + Q/R prologue + WMMA flash attention (gate fused when `gate` is set).
+/// kv_write (optionally fused with K/V ShortConv4) + Q/R prologue + WMMA flash attention.
 void AttnPrefill(hipStream_t s, const PrefillAttn& a);
+/// Fused post-attn ShortConv4 + state update + residual/block update (0-ULP, no AO buffer).
+void PostConvResidPrefill(hipStream_t s, const float* x, float* state, const float* w,
+                          float* cur, float* blk, int t_count, float scale);
+/// Fused k_sum_pairs(ye) + FFN ShortConv4 + state update + residual add (0-ULP, no moe/AO buffers).
+void SumPairsConvResidPrefill(hipStream_t s, const float* pairs, float* state, const float* w,
+                              float* cur, int t_count, float scale);
 
 
 /// Prefill loop controller and router over T tokens (F32 weights, tiled SIMT).
@@ -248,13 +359,24 @@ struct CtlPJobs {
   int n;
 };
 void CtlPrefill(hipStream_t s, const CtlPJobs& jobs, int t, float eps);
+void CtlGateOnlyPrefill(hipStream_t s, const CtlPJobs& jobs, int t, float eps);
+void CtlApplyOnePrefill(hipStream_t s, const CtlPJobs& jobs, int job_idx, int t);
 /// logits[t][r] = W[r] . x[t] for the F32 [128][2304] router.
 void RouterPrefill(hipStream_t s, const float* w, const float* x, float* logits, int t);
 /// Sigmoid, biased top-8 and renormalisation of router logits [t][128] (wave per token).
 void TopkPrefill(hipStream_t s, const float* logits, const float* bias, int* ids, float* wts, int t,
                  float rscale);
+struct SkinnyJob {
+  const float* x;
+  int ldx;
+  const float* w;
+  int rows;
+  float* out;
+  int ldo;
+};
 /// out[t][r] = W[r] . x[t] (r < rows <= 64, K = 2304, W padded to 64 rows, F32).
 void SkinnyPrefill(hipStream_t s, const float* x, int ldx, const float* w, int rows, float* out,
                    int ldo, int t);
+void SkinnyPrefillMulti(hipStream_t s, const SkinnyJob* jobs, int njobs, int t);
 
 }  // namespace gufo::models::inkling2::fast

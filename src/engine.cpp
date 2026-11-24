@@ -177,6 +177,14 @@ struct Engine::Impl {
     Check(hipStreamWaitEvent(ds, e, 0), "join wait");
   }
   bool fast_prefill = true;
+  bool fast_msg_mix = false;
+  bool fast_head_p = true;
+  int fused_conv_p = 7;
+  bool fast_wmma_p = true;
+  bool fast_rms_f16 = true;
+  bool ctl_mall = true;
+  float* h_logits_pinned = nullptr;
+  int h_logits_cap = 0;
   // INKLING2_PROFILE=1 (needs INKLING2_NOGRAPH=1): per-section GPU time of the decode step
   bool prof = false;
   std::vector<std::pair<const char*, hipEvent_t>> prof_ev;
@@ -252,7 +260,10 @@ struct Engine::Impl {
   // F16 copies of the F32 loop-controller and router weights for the decode GEMVs (half the bytes;
   // INKLING2_CTL_F32=1 keeps F32). Prefill keeps using the F32 originals.
   bool ctl_half = true;
-  bool down_e = true;  // MoE down as one block row per (token, expert) (INKLING2_DOWN_E=0: one block row per token)
+  bool down_e = true;
+  float* d_argmax_v = nullptr;
+  int* d_argmax_i = nullptr;
+  int* d_argmax_out = nullptr;
   float* d_moe_part = nullptr;
   std::map<const void*, void*> half_of;
   const void* HW(const TensorRef& t) const {
@@ -272,11 +283,20 @@ struct Engine::Impl {
   }
   bool no_batch = false;  // INKLING2_NOBATCH=1: DecodeBatch runs the sessions one after another
   std::map<int, hipGraphExec_t> graphs;
+  std::map<int, hipGraphExec_t> verify_graphs;
+  std::set<int> failed_verify_graphs;
+  std::map<int, hipGraphExec_t> draft_graphs;
+  std::set<int> failed_draft_graphs;
+  bool dspark_graph = true;
+  bool attn_seq = false;
+  bool moe_coal = false;
+  bool moe_preq = false;
+  int moe_split_min = 999;
   std::set<int> failed_graphs;  // keys whose capture failed: those steps run eagerly, no retry
   float *d_cur, *d_prelude, *d_bankout, *d_msgs, *d_mixed, *d_ctl, *d_in, *d_g64, *d_proj, *d_sink,
       *d_dyn, *d_ob, *d_ao, *d_h, *d_mixf, *d_hn, *d_moe, *d_rlog, *d_wts8, *d_act8, *d_ws_o, *d_ws_m,
       *d_ws_l;
-  static constexpr int kMaxB = 4;  // sessions per decode batch
+  static constexpr int kMaxB = 12;  // decode/verify scratch capacity (DecodeBatch max=4, VerifyBlock max=6)
   // token strides (floats) of the decode buffers
   static constexpr int kSIn = 3 * kEmbd;    // d_in, d_mixed
   static constexpr int kSCtl = 4 * kEmbd;   // d_ctl, d_msgs
@@ -287,8 +307,25 @@ struct Engine::Impl {
   int nblk_alloc = 0;
   int* d_ids8;
   int* d_step;  // {token, position}
+  float* d_taps[4]{};     // [4][kMaxB * kEmbd] decode/verify tap captures
+  float* p_taps[4]{};     // [4][U * kEmbd] prefill tap captures (allocated lazily)
+  int p_taps_cap = 0;
+  float* d_conv_snap = nullptr;  // [kMaxB][48][kConvChannels][3] ShortConv snapshots
+  float* d_dspark_emb_raw = nullptr;
+  bool seq_verify = false;
+  bool tree_verify = false;
+  bool capture_taps = false;
+  fs::TreeVerifyMeta* d_tree_meta = nullptr;
+  float* d_conv_in = nullptr;
+  float* d_tree_conv_rec = nullptr;
+  float* d_win_taps[4]{};
   unsigned* d_counter;
   fs::SlotEntry* d_tbl;
+  fs::CoalGroup* d_moe_coal = nullptr;
+  int* d_moe_solo = nullptr;
+  fs::DupGroup* d_moe_dup = nullptr;
+  void *d_gu_aq = nullptr, *d_dn_aq = nullptr;
+  float *d_gu_asc = nullptr, *d_dn_asc = nullptr;
   const float* d_states[16];
   int d_ns = 0;
   // ---- M2 hook: layered prefill (spill/restore of the transient activations around a yield) ----
@@ -360,7 +397,7 @@ struct Engine::Impl {
     if (mid) {
       Unspill();
       // The dense-GEMM work items are per ubatch and shared: another session's Forward replaced them.
-      if (fast_prefill) UploadDenseItems();
+      if (fast_prefill && !fast_wmma_p) UploadDenseItems();
     }
   }
   // ---- end M2 hook ----
@@ -383,6 +420,8 @@ struct Engine::Impl {
 
   ~Impl() {
     for (auto& g : graphs) (void)hipGraphExecDestroy(g.second);
+    for (auto& g : verify_graphs) (void)hipGraphExecDestroy(g.second);
+    for (auto& g : draft_graphs) (void)hipGraphExecDestroy(g.second);
     if (ds) (void)hipStreamDestroy(ds);
     if (ds2) (void)hipStreamDestroy(ds2);
     for (auto& e : fork_ev)
@@ -390,6 +429,7 @@ struct Engine::Impl {
     for (void* p : scratch_allocs) (void)hipFree(p);
     for (float* p : msgq)
       if (p) (void)hipFree(p);
+    if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
   }
 
   void Init(Engine* e) {
@@ -442,6 +482,14 @@ struct Engine::Impl {
     off_d = NewInts(129);
     sorted_d = NewInts(u * 8);
     logits_d = NewBuf(static_cast<std::size_t>(kLogitChunk) * cfg->n_vocab_text);
+    if (hipHostMalloc(reinterpret_cast<void**>(&h_logits_pinned),
+                      static_cast<std::size_t>(cfg->n_vocab_text) * sizeof(float),
+                      hipHostMallocDefault) == hipSuccess) {
+      h_logits_cap = static_cast<int>(cfg->n_vocab_text);
+    } else {
+      h_logits_pinned = nullptr;
+      (void)hipGetLastError();
+    }
     // message queries of the core layers as contiguous [4][2304]
     for (std::uint32_t il = cfg->core_start; il < cfg->core_end; ++il) {
       float* q = static_cast<float*>(AllocDevice(4 * kEmbd * 4, "msg query"));
@@ -480,6 +528,14 @@ struct Engine::Impl {
       mws.item_e = NewInts(moe_max_items);
       mws.item_start = NewInts(moe_max_items);
       mws.item_n = NewInts(moe_max_items);
+      mws.nitems32 = NewInts(1);
+      mws.item_e32 = NewInts(136);
+      mws.item_start32 = NewInts(136);
+      mws.item_n32 = NewInts(136);
+      mws.nitems16 = NewInts(1);
+      mws.item_e16 = NewInts(136);
+      mws.item_start16 = NewInts(136);
+      mws.item_n16 = NewInts(136);
       mws.postok = NewInts(u * 8);
       mws.pair = NewInts(u * 8);
       mws.posw = NewBuf(u * 8);
@@ -492,6 +548,20 @@ struct Engine::Impl {
     no_batch = std::getenv("INKLING2_NOBATCH") != nullptr;
     ctl_half = std::getenv("INKLING2_CTL_F32") == nullptr;
     if (const char* t = std::getenv("INKLING2_DOWN_E")) down_e = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_DSPARK_GRAPH")) dspark_graph = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_ATTN_SEQ")) attn_seq = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_MOE_COAL")) moe_coal = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_MOE_PREQ")) moe_preq = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_FAST_MSG_MIX")) fast_msg_mix = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_FAST_HEAD_P")) fast_head_p = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_FUSED_CONV_P")) { int v = std::atoi(t); fused_conv_p = (v == 1) ? 7 : v; }
+    if (const char* t = std::getenv("INKLING2_FAST_WMMA_P")) fast_wmma_p = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_FAST_RMS_F16")) fast_rms_f16 = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_CTL_MALL")) ctl_mall = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_MOE_SPLIT")) {
+      const int v = std::atoi(t);
+      moe_split_min = (v <= 0) ? 999 : (v == 1 ? 4 : v);
+    }
     if (ctl_half) {
       for (std::uint32_t il = 0; il < 24; ++il) {
         const LayerWeights& L = w->layers[il];
@@ -546,11 +616,30 @@ struct Engine::Impl {
     d_pf_sink = NewBuf(4);
     d_moe_part = NewBuf(B * 8 * kEmbd);
     d_ids8 = NewInts(B * 8);
+    d_argmax_v = NewBuf(B * 32);
+    d_argmax_i = NewInts(B * 32);
+    d_argmax_out = NewInts(B);
     d_step = NewInts(2 * B);  // tokens [B], positions [B]
+    for (int i = 0; i < 4; ++i) d_taps[i] = NewBuf(B * kEmbd);
     d_counter = reinterpret_cast<unsigned*>(NewInts(B));
     Check(hipMemset(d_counter, 0, B * 4), "counter");
     d_tbl = static_cast<fs::SlotEntry*>(AllocDevice(B * 48 * sizeof(fs::SlotEntry), "slot table"));
     scratch_allocs.push_back(d_tbl);
+    d_moe_coal = static_cast<fs::CoalGroup*>(AllocDevice(B * 8 * sizeof(fs::CoalGroup), "moe coal"));
+    scratch_allocs.push_back(d_moe_coal);
+    d_gu_aq = AllocDevice(B * 2 * 144 * 16, "gu aq");
+    scratch_allocs.push_back(d_gu_aq);
+    d_gu_asc = NewBuf(B * 2 * 144);
+    d_dn_aq = AllocDevice(B * 8 * 2 * 72 * 16, "dn aq");
+    scratch_allocs.push_back(d_dn_aq);
+    d_dn_asc = NewBuf(B * 8 * 2 * 72);
+    d_moe_solo = NewInts(B * 8);
+    d_moe_dup = static_cast<fs::DupGroup*>(AllocDevice(B * 4 * sizeof(fs::DupGroup), "moe dup"));
+    scratch_allocs.push_back(d_moe_dup);
+    d_tree_meta = static_cast<fs::TreeVerifyMeta*>(AllocDevice(sizeof(fs::TreeVerifyMeta), "tree meta"));
+    scratch_allocs.push_back(d_tree_meta);
+    d_conv_in = NewBuf(B * kEmbd);
+    for (int i = 0; i < 4; ++i) d_win_taps[i] = NewBuf(B * kEmbd);
     const int ff = static_cast<int>(cfg->n_ff_expert);
     for (std::uint32_t il = 0; il < 24; ++il) {
       const LayerWeights& L = w->layers[il];
@@ -604,7 +693,7 @@ struct Engine::Impl {
     head_fast = IsType(w->output, kk::kTQ8_0);
     // Capture the short-context graphs now (single-threaded, before any cache thread exists).
     if (use_graph && fast_decode && BatchCapable()) {
-      for (nb = 1; nb <= kMaxB; ++nb) (void)CaptureGraph(2048, 2048 * 8 + nb);
+      for (nb = 1; nb <= static_cast<int>(kMaxDecodeBatch); ++nb) (void)CaptureGraph(2048, 2048 * 16 + nb);
       nb = 1;
     }
   }
@@ -653,11 +742,19 @@ struct Engine::Impl {
     const bool is_swa = !L.is_global;
     Session::Slot& slot = ss.slots_[slot_idx];
     PMark("p_start");
-    kk::Copy(s, cur, inpSA, T * kEmbd);
+    const int fc_m = fast_prefill ? fused_conv_p : 0;
+    const bool fc_kv = (fc_m & 1) != 0;
+    const bool fc_attn = (fc_m & 2) != 0;
+    const bool fc_ffn = (fc_m & 4) != 0;
+    if (!fc_attn) kk::Copy(s, cur, inpSA, T * kEmbd);
 
     // A. attention inputs
+    const LayerFast& F = lf[ip];
+    const bool fp = fast_prefill && F.proj;
+    const bool do_rms_f16 = fp && fast_rms_f16;
     In inp[3] = {{cur, kEmbd}, {cur, kEmbd}, {cur, kEmbd}};
     bool normed = false;  // the fused mix already wrote the normalised inputs into in[]
+    bool iq16_ready = false, ik16_ready = false, iv16_ready = false;
     if (L.attn_res_query) {
       const int nq = is_swa ? 1 : 3;
       if (fast_prefill && !msg) {
@@ -672,13 +769,36 @@ struct Engine::Impl {
           mj.nw[j] = is_swa ? DF(L.attn_norm)
                             : DF(j == 0 ? L.attn_q_inp_norm : j == 1 ? L.attn_k_inp_norm : L.attn_v_inp_norm);
         }
+        if (do_rms_f16) {
+          mj.outq16[0] = p_iq16;
+          iq16_ready = true;
+          if (!is_swa) {
+            mj.outq16[1] = p_ik16;
+            mj.outq16[2] = p_iv16;
+            ik16_ready = iv16_ready = true;
+          }
+        }
         fs::Mix(s, mj, cfg->rms_eps);
         normed = true;
+      } else if (fast_prefill && fast_msg_mix) {
+        fs::MixJob mj{};
+        kk::MixStates st = States(cur);
+        for (int i = 0; i < st.n; ++i) mj.st[mj.n++] = st.ptr[i];
+        mj.query = DF(L.attn_res_query);
+        mj.out = mixed;
+        mj.nq = nq;
+        mj.ntok = T;
+        fs::Mix(s, mj, cfg->rms_eps);
+        for (int j = 0; j < 3; ++j) inp[j] = {mixed + (is_swa ? 0 : j) * kEmbd, nq * kEmbd};
       } else {
         kk::Mix(s, States(cur), DF(L.attn_res_query), nq, kEmbd, T, mixed, cfg->rms_eps);
         for (int j = 0; j < 3; ++j) inp[j] = {mixed + (is_swa ? 0 : j) * kEmbd, nq * kEmbd};
       }
     }
+    bool ctl_rms_done = false;
+    const float* iq = nullptr;
+    const float* ik = nullptr;
+    const float* iv = nullptr;
     if (msg) {
       if (fast_prefill) {
         fs::CtlPJobs cj{};
@@ -686,10 +806,35 @@ struct Engine::Impl {
         for (int j = 0; j < 3; ++j) {
           const LoopController& c = L.loop[kStreamQ + j];
           cj.j[j] = {inp[j].p, inp[j].ld, msg + j * kEmbd, 4 * kEmbd, DF(c.down), DF(c.gain),
-                     DF(c.forget), gate64 + static_cast<std::size_t>(j) * U * 64, ctl[j]};
+                     DF(c.forget), gate64 + static_cast<std::size_t>(j) * U * 64,
+                     (do_rms_f16 && ctl_mall) ? ctl[0] : ctl[j]};
         }
-        fs::CtlPrefill(s, cj, T, cfg->rms_eps);
-        for (int j = 0; j < 3; ++j) inp[j] = {ctl[j], kEmbd};
+        if (do_rms_f16 && ctl_mall) {
+          fs::CtlGateOnlyPrefill(s, cj, T, cfg->rms_eps);
+          const float* nw[3];
+          if (is_swa) {
+            nw[0] = nw[1] = nw[2] = DF(L.attn_norm);
+          } else {
+            nw[0] = DF(L.attn_q_inp_norm);
+            nw[1] = DF(L.attn_k_inp_norm);
+            nw[2] = DF(L.attn_v_inp_norm);
+          }
+          void* f16_out[3] = {p_iq16, p_ik16, p_iv16};
+          for (int j = 0; j < 3; ++j) {
+            fs::CtlApplyOnePrefill(s, cj, j, T);
+            const fs::RmsF16Job rj = {
+                ctl[0], kEmbd, nw[j], (is_swa && j > 0) ? nullptr : in[j], f16_out[j]};
+            fs::RmsNormExactF16(s, &rj, 1, T, cfg->rms_eps);
+          }
+          iq = in[0];
+          ik = in[1];
+          iv = in[2];
+          iq16_ready = ik16_ready = iv16_ready = true;
+          ctl_rms_done = true;
+        } else {
+          fs::CtlPrefill(s, cj, T, cfg->rms_eps);
+          for (int j = 0; j < 3; ++j) inp[j] = {ctl[j], kEmbd};
+        }
       } else {
         for (int j = 0; j < 3; ++j) {
           Control(L.loop[kStreamQ + j], inp[j], msg + j * kEmbd, 4 * kEmbd, ctl[j]);
@@ -697,32 +842,76 @@ struct Engine::Impl {
         }
       }
     }
-    const float* iq;
-    const float* ik;
-    const float* iv;
-    if (normed) {
+    if (ctl_rms_done) {
+      // already normalized into p_iq16/p_ik16/p_iv16 and in[0..2] with ctl[0] MALL reuse
+    } else if (normed) {
       iq = in[0];
       ik = is_swa ? in[0] : in[1];
       iv = is_swa ? in[0] : in[2];
     } else if (is_swa) {
       const float* nw = DF(L.attn_norm);
       if (msg) {
-        for (int j = 0; j < 3; ++j)
-          kk::RmsNorm(s, inp[j].p, inp[j].ld, nw, in[j], kEmbd, kEmbd, T, cfg->rms_eps);
+        if (do_rms_f16) {
+          const fs::RmsF16Job rj[3] = {
+              {inp[0].p, inp[0].ld, nw, in[0], p_iq16},
+              {inp[1].p, inp[1].ld, nw, nullptr, p_ik16},
+              {inp[2].p, inp[2].ld, nw, nullptr, p_iv16},
+          };
+          fs::RmsNormExactF16(s, rj, 3, T, cfg->rms_eps);
+          iq16_ready = ik16_ready = iv16_ready = true;
+        } else if (fast_prefill && fast_msg_mix) {
+          fs::NormJobs nj{{inp[0].p, inp[1].p, inp[2].p},
+                          {nw, nw, nw},
+                          {in[0], in[1], in[2]},
+                          3,
+                          {inp[0].ld, inp[1].ld, inp[2].ld},
+                          {kEmbd, kEmbd, kEmbd}};
+          fs::Rms(s, nj, cfg->rms_eps, T);
+        } else {
+          for (int j = 0; j < 3; ++j)
+            kk::RmsNorm(s, inp[j].p, inp[j].ld, nw, in[j], kEmbd, kEmbd, T, cfg->rms_eps);
+        }
         iq = in[0];
         ik = in[1];
         iv = in[2];
       } else {
-        kk::RmsNorm(s, inp[0].p, inp[0].ld, nw, in[0], kEmbd, kEmbd, T, cfg->rms_eps);
+        if (do_rms_f16) {
+          const fs::RmsF16Job rj = {inp[0].p, inp[0].ld, nw, in[0], p_iq16};
+          fs::RmsNormExactF16(s, &rj, 1, T, cfg->rms_eps);
+          iq16_ready = true;
+        } else if (fast_prefill && fast_msg_mix) {
+          fs::NormJobs nj{{inp[0].p}, {nw}, {in[0]}, 1, {inp[0].ld}, {kEmbd}};
+          fs::Rms(s, nj, cfg->rms_eps, T);
+        } else {
+          kk::RmsNorm(s, inp[0].p, inp[0].ld, nw, in[0], kEmbd, kEmbd, T, cfg->rms_eps);
+        }
         iq = ik = iv = in[0];
       }
     } else {
-      kk::RmsNorm(s, inp[0].p, inp[0].ld, DF(L.attn_q_inp_norm), in[0], kEmbd, kEmbd, T,
-                  cfg->rms_eps);
-      kk::RmsNorm(s, inp[1].p, inp[1].ld, DF(L.attn_k_inp_norm), in[1], kEmbd, kEmbd, T,
-                  cfg->rms_eps);
-      kk::RmsNorm(s, inp[2].p, inp[2].ld, DF(L.attn_v_inp_norm), in[2], kEmbd, kEmbd, T,
-                  cfg->rms_eps);
+      if (do_rms_f16) {
+        const fs::RmsF16Job rj[3] = {
+            {inp[0].p, inp[0].ld, DF(L.attn_q_inp_norm), in[0], p_iq16},
+            {inp[1].p, inp[1].ld, DF(L.attn_k_inp_norm), in[1], p_ik16},
+            {inp[2].p, inp[2].ld, DF(L.attn_v_inp_norm), in[2], p_iv16},
+        };
+        fs::RmsNormExactF16(s, rj, 3, T, cfg->rms_eps);
+        iq16_ready = ik16_ready = iv16_ready = true;
+      } else if (fast_prefill && fast_msg_mix) {
+        fs::NormJobs nj{{inp[0].p, inp[1].p, inp[2].p},
+                        {DF(L.attn_q_inp_norm), DF(L.attn_k_inp_norm), DF(L.attn_v_inp_norm)},
+                        {in[0], in[1], in[2]},
+                        3,
+                        {inp[0].ld, inp[1].ld, inp[2].ld},
+                        {kEmbd, kEmbd, kEmbd}};
+        fs::Rms(s, nj, cfg->rms_eps, T);
+      } else {
+        kk::RmsNorm(s, inp[0].p, inp[0].ld, DF(L.attn_q_inp_norm), in[0], kEmbd, kEmbd, T,
+                    cfg->rms_eps);
+        kk::RmsNorm(s, inp[1].p, inp[1].ld, DF(L.attn_k_inp_norm), in[1], kEmbd, kEmbd, T,
+                    cfg->rms_eps);
+        kk::RmsNorm(s, inp[2].p, inp[2].ld, DF(L.attn_v_inp_norm), in[2], kEmbd, kEmbd, T,
+                    cfg->rms_eps);
+      }
       iq = in[0];
       ik = in[1];
       iv = in[2];
@@ -730,24 +919,49 @@ struct Engine::Impl {
 
     PMark("p_a_in");
     // B. projections
-    const LayerFast& F = lf[ip];
-    const bool fp = fast_prefill && F.proj;
     if (fp) {
       const std::size_t n = static_cast<std::size_t>(T) * kEmbd;
-      fs::CvtF16(s, iq, p_iq16, n);
-      if (ik != iq) fs::CvtF16(s, ik, p_ik16, n);
-      if (iv != iq && iv != ik) fs::CvtF16(s, iv, p_iv16, n);
+      if (!iq16_ready) fs::CvtF16(s, iq, p_iq16, n);
+      if (ik != iq && !ik16_ready) fs::CvtF16(s, ik, p_ik16, n);
+      if (iv != iq && iv != ik && !iv16_ready) fs::CvtF16(s, iv, p_iv16, n);
       const void* a_q = p_iq16;
       const void* a_k = ik != iq ? p_ik16 : p_iq16;
       const void* a_v = iv == iq ? p_iq16 : (iv == ik ? a_k : p_iv16);
-      auto mm = [&](const TensorRef& wt, const void* a, float* out) {
-        fs::GemmDense(s, D(wt), static_cast<int>(wt.ne[1]), static_cast<int>(wt.ne[0]), a, out, DenseItems());
-      };
-      mm(L.attn_q, a_q, Qb);
-      mm(L.attn_k, a_k, Kb);
-      mm(L.attn_v, a_v, Vb);
-      mm(L.attn_rel, a_q, Rb);
-      mm(L.attn_gate, a_q, Gb);
+      if (fast_wmma_p) {
+        if (a_k == a_q && a_v == a_q) {
+          const fs::DenseProjJob jobs[5] = {
+              {D(L.attn_q), Qb, kQ},
+              {D(L.attn_gate), Gb, kQ},
+              {D(L.attn_rel), Rb, kRel},
+              {D(L.attn_k), Kb, kKV},
+              {D(L.attn_v), Vb, kKV},
+          };
+          fs::GemmDenseMulti(s, jobs, 5, kEmbd, a_q, T);
+        } else {
+          const fs::DenseProjJob qjobs[3] = {
+              {D(L.attn_q), Qb, kQ},
+              {D(L.attn_gate), Gb, kQ},
+              {D(L.attn_rel), Rb, kRel},
+          };
+          fs::GemmDenseMulti(s, qjobs, 3, kEmbd, a_q, T);
+          if (a_k == a_v) {
+            const fs::DenseProjJob kvjobs[2] = {{D(L.attn_k), Kb, kKV}, {D(L.attn_v), Vb, kKV}};
+            fs::GemmDenseMulti(s, kvjobs, 2, kEmbd, a_k, T);
+          } else {
+            fs::GemmQ8Direct(s, D(L.attn_k), kKV, kEmbd, a_k, Kb, T);
+            fs::GemmQ8Direct(s, D(L.attn_v), kKV, kEmbd, a_v, Vb, T);
+          }
+        }
+      } else {
+        auto mm = [&](const TensorRef& wt, const void* a, float* out) {
+          fs::GemmDense(s, D(wt), static_cast<int>(wt.ne[1]), static_cast<int>(wt.ne[0]), a, out, DenseItems());
+        };
+        mm(L.attn_q, a_q, Qb);
+        mm(L.attn_k, a_k, Kb);
+        mm(L.attn_v, a_v, Vb);
+        mm(L.attn_rel, a_q, Rb);
+        mm(L.attn_gate, a_q, Gb);
+      }
     } else {
       G(L.attn_q, iq, kEmbd, Qb, kQ, T);
       G(L.attn_k, ik, kEmbd, Kb, kKV, T);
@@ -758,12 +972,17 @@ struct Engine::Impl {
     const float* dk = nullptr;
     const float* dv = nullptr;
     if (fast_prefill && F.tiny_pad) {
-      fs::SkinnyPrefill(s, iq, kEmbd, F.sink_f, 24, Sb, 24, T);
       if (!is_swa) {
-        fs::SkinnyPrefill(s, ik, kEmbd, F.kconv_f, 32, dynK, 32, T);
-        fs::SkinnyPrefill(s, iv, kEmbd, F.vconv_f, 32, dynV, 32, T);
+        const fs::SkinnyJob sj[3] = {
+            {iq, kEmbd, F.sink_f, 24, Sb, 24},
+            {ik, kEmbd, F.kconv_f, 32, dynK, 32},
+            {iv, kEmbd, F.vconv_f, 32, dynV, 32},
+        };
+        fs::SkinnyPrefillMulti(s, sj, 3, T);
         dk = dynK;
         dv = dynV;
+      } else {
+        fs::SkinnyPrefill(s, iq, kEmbd, F.sink_f, 24, Sb, 24, T);
       }
     } else {
       G(L.attn_sink_proj, iq, kEmbd, Sb, 24, T);
@@ -776,10 +995,12 @@ struct Engine::Impl {
     }
     const float conv_scale = 1.0f / std::sqrt(static_cast<float>((is_swa ? 1 : 2) * 4 + 1));
     float* cs = slot.conv;
-    kk::Conv(s, Kb, cs + kConvOffK * 3, DF(L.attn_k_conv), dk, Kc, T, kKV, 128, conv_scale);
-    kk::Conv(s, Vb, cs + kConvOffV * 3, DF(L.attn_v_conv), dv, Vc, T, kKV, 128, conv_scale);
-    kk::ConvStateUpdate(s, Kb, cs + kConvOffK * 3, T, kKV);
-    kk::ConvStateUpdate(s, Vb, cs + kConvOffV * 3, T, kKV);
+    if (!fc_kv) {
+      kk::Conv(s, Kb, cs + kConvOffK * 3, DF(L.attn_k_conv), dk, Kc, T, kKV, 128, conv_scale);
+      kk::Conv(s, Vb, cs + kConvOffV * 3, DF(L.attn_v_conv), dv, Vc, T, kKV, 128, conv_scale);
+      kk::ConvStateUpdate(s, Kb, cs + kConvOffK * 3, T, kKV);
+      kk::ConvStateUpdate(s, Vb, cs + kConvOffV * 3, T, kKV);
+    }
 
     PMark("p_proj");
     // C/D. clips, KV write, attention
@@ -790,8 +1011,8 @@ struct Engine::Impl {
       pa.pos0 = pos0;
       pa.cap = static_cast<int>(slot.rows);
       pa.swa = is_swa ? 1 : 0;
-      pa.k = Kc;
-      pa.v = Vc;
+      pa.k = fc_kv ? Kb : Kc;
+      pa.v = fc_kv ? Vb : Vc;
       pa.q = Qb;
       pa.r = Rb;
       pa.qscale = DF(L.attn_q_clip);
@@ -809,6 +1030,16 @@ struct Engine::Impl {
       pa.eps = cfg->rms_eps;
       pa.tau_floor = static_cast<float>(cfg->log_scale_floor);
       pa.tau_alpha = cfg->log_scale_alpha;
+      if (fc_kv) {
+        pa.wk = DF(L.attn_k_conv);
+        pa.wv = DF(L.attn_v_conv);
+        pa.dk = dk;
+        pa.dv = dv;
+        pa.cs_k = cs + kConvOffK * 3;
+        pa.cs_v = cs + kConvOffV * 3;
+        pa.conv_scale = conv_scale;
+        pa.fuse_kv_conv = 1;
+      }
       fs::AttnPrefill(s, pa);
     } else {
       const float* tau_p = is_swa ? nullptr : tau;
@@ -830,27 +1061,38 @@ struct Engine::Impl {
     PMark("p_attn");
     if (fast_prefill && F.oproj) {
       fs::CvtF16(s, Ob, p_ob16, static_cast<std::size_t>(T) * kQ);
-      fs::GemmDense(s, D(L.attn_output), kEmbd, kQ, p_ob16, AOp, DenseItems());
+      if (fast_wmma_p)
+        fs::GemmQ8Direct(s, D(L.attn_output), kEmbd, kQ, p_ob16, AOp, T);
+      else
+        fs::GemmDense(s, D(L.attn_output), kEmbd, kQ, p_ob16, AOp, DenseItems());
     } else {
       G(L.attn_output, Ob, kQ, AOp, kEmbd, T);
     }
-    kk::Conv(s, AOp, cs + kConvOffAttn * 3, DF(L.attn_post_conv), nullptr, AO, T, kEmbd, 128,
-             1.0f / std::sqrt(5.0f));
-    kk::ConvStateUpdate(s, AOp, cs + kConvOffAttn * 3, T, kEmbd);
-
-    PMark("p_oproj");
-    // E. residual / block bookkeeping
-    if (ip % cfg->attn_res_block == 0) {
-      kk::Copy(s, inpSA, blocks[nblocks++], T * kEmbd);
-      kk::Copy(s, AO, cur, T * kEmbd);
+    if (fc_attn) {
+      float* blk_dst = (ip % cfg->attn_res_block == 0) ? blocks[nblocks++] : nullptr;
+      fs::PostConvResidPrefill(s, AOp, cs + kConvOffAttn * 3, DF(L.attn_post_conv), cur, blk_dst, T,
+                               1.0f / std::sqrt(5.0f));
+      PMark("p_oproj");
     } else {
-      kk::Add(s, inpSA, AO, cur, T * kEmbd);
+      kk::Conv(s, AOp, cs + kConvOffAttn * 3, DF(L.attn_post_conv), nullptr, AO, T, kEmbd, 128,
+               1.0f / std::sqrt(5.0f));
+      kk::ConvStateUpdate(s, AOp, cs + kConvOffAttn * 3, T, kEmbd);
+
+      PMark("p_oproj");
+      // E. residual / block bookkeeping
+      if (ip % cfg->attn_res_block == 0) {
+        kk::Copy(s, inpSA, blocks[nblocks++], T * kEmbd);
+        kk::Copy(s, AO, cur, T * kEmbd);
+      } else {
+        kk::Add(s, inpSA, AO, cur, T * kEmbd);
+      }
     }
     // ffn_inp = cur
 
     // F. MoE input
     const float* hin = mixf;
     bool h_done = false;
+    bool h16_ready = false;
     if (fast_prefill && !msg) {
       fs::MixJob mj{};
       kk::MixStates st = States(cur);
@@ -860,8 +1102,21 @@ struct Engine::Impl {
       mj.ntok = T;
       mj.outq[0] = h;
       mj.nw[0] = DF(L.ffn_norm);
+      if (lf[ip].moe >= 0 && fast_rms_f16) {
+        mj.outq16[0] = p_h16;
+        h16_ready = true;
+      }
       fs::Mix(s, mj, cfg->rms_eps);
       h_done = true;
+    } else if (fast_prefill && fast_msg_mix) {
+      fs::MixJob mj{};
+      kk::MixStates st = States(cur);
+      for (int i = 0; i < st.n; ++i) mj.st[mj.n++] = st.ptr[i];
+      mj.query = DF(L.ffn_res_query);
+      mj.out = mixf;
+      mj.nq = 1;
+      mj.ntok = T;
+      fs::Mix(s, mj, cfg->rms_eps);
     } else {
       kk::Mix(s, States(cur), DF(L.ffn_res_query), 1, kEmbd, T, mixf, cfg->rms_eps);
     }
@@ -878,16 +1133,33 @@ struct Engine::Impl {
       }
       hin = ctl[0];
     }
-    if (!h_done) kk::RmsNorm(s, hin, kEmbd, DF(L.ffn_norm), h, kEmbd, kEmbd, T, cfg->rms_eps);
+    if (!h_done) {
+      if (fast_prefill && lf[ip].moe >= 0 && fast_rms_f16) {
+        const fs::RmsF16Job rj = {hin, kEmbd, DF(L.ffn_norm), h, p_h16};
+        fs::RmsNormExactF16(s, &rj, 1, T, cfg->rms_eps);
+        h16_ready = true;
+      } else if (fast_prefill && fast_msg_mix) {
+        fs::NormJobs nj{{hin}, {DF(L.ffn_norm)}, {h}, 1, {kEmbd}, {kEmbd}};
+        fs::Rms(s, nj, cfg->rms_eps, T);
+      } else {
+        kk::RmsNorm(s, hin, kEmbd, DF(L.ffn_norm), h, kEmbd, kEmbd, T, cfg->rms_eps);
+      }
+    }
 
     PMark("p_f_in");
     // G. MoE
-    Moe(L, lf[ip]);
+    const bool fuse_ffn_tail = fc_ffn && (lf[ip].moe >= 0);
+    Moe(L, lf[ip], fuse_ffn_tail, h16_ready);
     PMark("p_moe");
-    kk::Conv(s, moe, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), nullptr, AO, T, kEmbd, 128,
-             1.0f / std::sqrt(5.0f));
-    kk::ConvStateUpdate(s, moe, cs + kConvOffFfn * 3, T, kEmbd);
-    kk::Add(s, cur, AO, cur, T * kEmbd);
+    if (fuse_ffn_tail) {
+      fs::SumPairsConvResidPrefill(s, ye, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), cur, T,
+                                   1.0f / std::sqrt(5.0f));
+    } else {
+      kk::Conv(s, moe, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), nullptr, AO, T, kEmbd, 128,
+               1.0f / std::sqrt(5.0f));
+      kk::ConvStateUpdate(s, moe, cs + kConvOffFfn * 3, T, kEmbd);
+      kk::Add(s, cur, AO, cur, T * kEmbd);
+    }
     PMark("p_tail");
   }
 
@@ -912,7 +1184,7 @@ struct Engine::Impl {
           "items");
   }
 
-  void Moe(const LayerWeights& L, const LayerFast& F) {
+  void Moe(const LayerWeights& L, const LayerFast& F, bool skip_sum = false, bool h16_ready = false) {
     const int E = static_cast<int>(cfg->n_expert), K = static_cast<int>(cfg->n_expert_used);
     const int nff = static_cast<int>(cfg->n_ff_expert);
     if (fast_prefill)
@@ -926,10 +1198,10 @@ struct Engine::Impl {
     const int P = T * K;
     PMark("p_router");
     if (fast_prefill && F.moe >= 0) {
-      const int tile = T >= 1024 ? 64 : 32;
+      const int tile = T >= 1024 ? (fs::MoeTilePref() >= 128 ? 128 : fs::MoeTilePref()) : 32;
       const int max_items = (P + tile - 1) / tile + E;
       fs::MoeRoute(s, ids_d, wts, P, tile, mws);
-      fs::CvtF16(s, h, p_h16, static_cast<std::size_t>(T) * kEmbd);
+      if (!h16_ready) fs::CvtF16(s, h, p_h16, static_cast<std::size_t>(T) * kEmbd);
       PMark("p_route");
       fs::MoeGuPrefill(s, F.moe, tile, D(L.ffn_gate_up_exps),
                        L.ffn_gate_up_scale ? DF(L.ffn_gate_up_scale) : nullptr, p_h16, p_act16, mws,
@@ -939,7 +1211,7 @@ struct Engine::Impl {
       // identical prefills must give identical bits, which the cache and seeded sampling rely on)
       fs::MoeDownPrefill(s, F.moe, tile, D(L.ffn_down_exps),
                          L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr, p_act16, moe, ye, T, mws,
-                         max_items, kEmbd);
+                         max_items, kEmbd, !skip_sum);
       return;
     }
     fs::RouteBuild(s, ids_d, P, E, off_d, sorted_d);
@@ -968,11 +1240,17 @@ struct Engine::Impl {
   // the post-conv + residual of the last op is deferred so that the next mix can absorb it
   struct Pending {
     bool on = false;
+    int slot_idx = 0;
     fs::ConvResidArgs a{};
   } pend;
   void FlushPending() {
     if (!pend.on) return;
-    fs::ConvResid(ds, pend.a, nb);
+    if (tree_verify)
+      fs::ConvResidTree(ds, pend.a, nb, d_conv_in, d_tree_meta, d_tree_conv_rec, pend.slot_idx);
+    else if (seq_verify)
+      fs::ConvResidSeq(ds, pend.a, nb, d_conv_snap, pend.slot_idx);
+    else
+      fs::ConvResid(ds, pend.a, nb);
     pend.on = false;
   }
 
@@ -989,7 +1267,7 @@ struct Engine::Impl {
     if (nw)
       for (int q = 0; q < nq; ++q) mj.nw[q] = nw[q];
     if (pend.on) {
-      if (nq == 1) {
+      if (!seq_verify && !tree_verify && nq == 1) {
         mj.has_cr = 1;
         mj.cr = pend.a;
         pend.on = false;
@@ -1172,7 +1450,12 @@ struct Engine::Impl {
       ka.eps = cfg->rms_eps;
       ka.ld = kSProj;
       ka.ldd = 64;
-      fs::KvPrep(ds, ka, nb);
+      if (tree_verify)
+        fs::KvPrepTree(ds, ka, nb, d_tree_meta, d_tree_conv_rec, slot_idx);
+      else if (seq_verify)
+        fs::KvPrepSeq(ds, ka, nb, d_conv_snap, slot_idx);
+      else
+        fs::KvPrep(ds, ka, nb);
     }
 
     Mark("kvprep");
@@ -1192,10 +1475,11 @@ struct Engine::Impl {
       aa.ws_o = d_ws_o;
       aa.ws_m = d_ws_m;
       aa.ws_l = d_ws_l;
+      const bool use_attn_seq = seq_verify && attn_seq && nb >= 2 && nb <= 5;
       aa.swa = swa ? 1 : 0;
       if (swa) {
         aa.chunk = 128;
-        aa.nsplit = 8;
+        aa.nsplit = use_attn_seq ? 9 : 8;
       } else {
         int chunk = std::clamp(bucket_ctx / 32, 128, 2048);
         chunk = std::max(chunk, (bucket_ctx / 256 + 63) / 64 * 64);
@@ -1208,7 +1492,12 @@ struct Engine::Impl {
       aa.tau_alpha = cfg->log_scale_alpha;
       aa.ldp = kSProj;
       aa.ws_tok = static_cast<int>(kMaxSplit * 8 * 12);
-      fs::AttnDecode(ds, aa, nb);
+      if (tree_verify)
+        fs::AttnDecodeTree(ds, aa, nb, d_tree_meta);
+      else if (use_attn_seq)
+        fs::AttnDecodeSeq(ds, aa, nb);
+      else
+        fs::AttnDecode(ds, aa, nb);
     }
     Mark("attn");
     if (F.oproj)
@@ -1229,6 +1518,7 @@ struct Engine::Impl {
         d_states[d_ns++] = ca.blk;
       }
       pend.on = true;
+      pend.slot_idx = slot_idx;
       pend.a = ca;
     }
     Mark("oproj_conv");
@@ -1274,15 +1564,45 @@ struct Engine::Impl {
                cfg->expert_weights_scale, nb, ctl_half);
     Mark("router");
     if (F.moe >= 0) {
-      fs::MoeGu(ds, F.moe, D(L.ffn_gate_up_exps), L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
-                d_h, d_ids8, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
-      Mark("moe_gu");
-      if (down_e)
-        fs::MoeDownE(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, d_act8,
-                     d_ids8, d_wts8, d_moe_part, kEmbd, nb);
-      else
-        fs::MoeDown(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
-                    d_act8, d_ids8, d_wts8, d_moe, kEmbd, nb);
+      if (moe_coal && down_e && nb >= 2) {
+        fs::BuildMoeCoal(ds, d_ids8, d_wts8, nb * 8, d_moe_coal);
+        fs::MoeGuCoal(ds, F.moe, D(L.ffn_gate_up_exps), L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                      d_h, d_moe_coal, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
+        Mark("moe_gu");
+        fs::MoeDownECoal(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
+                         d_act8, d_moe_coal, d_moe_part, kEmbd, nb);
+      } else if (down_e && nb >= moe_split_min) {
+        fs::BuildMoeSplit(ds, d_ids8, d_wts8, nb * 8, d_moe_solo, d_moe_dup);
+        fs::QuantRows(ds, kEmbd, F.moe, d_h, nb, d_gu_aq, d_gu_asc);
+        fs::MoeGuSolo(ds, F.moe, D(L.ffn_gate_up_exps), L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                      d_h, d_ids8, d_moe_solo, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
+        fs::MoeGuDup(ds, F.moe, D(L.ffn_gate_up_exps), L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                     d_gu_aq, d_gu_asc, d_moe_dup, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
+        Mark("moe_gu");
+        fs::QuantRows(ds, nff, F.moe, d_act8, nb * 8, d_dn_aq, d_dn_asc);
+        fs::MoeDownESolo(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
+                         d_act8, d_ids8, d_wts8, d_moe_solo, d_moe_part, kEmbd, nb);
+        fs::MoeDownEDup(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
+                        d_dn_aq, d_dn_asc, d_moe_dup, d_moe_part, kEmbd, nb);
+      } else if (moe_preq && down_e) {
+        fs::QuantRows(ds, kEmbd, F.moe, d_h, nb, d_gu_aq, d_gu_asc);
+        fs::MoeGuPreq(ds, F.moe, D(L.ffn_gate_up_exps), L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                      d_gu_aq, d_gu_asc, d_ids8, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
+        Mark("moe_gu");
+        fs::QuantRows(ds, nff, F.moe, d_act8, nb * 8, d_dn_aq, d_dn_asc);
+        fs::MoeDownEPreq(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
+                         d_dn_aq, d_dn_asc, d_ids8, d_wts8, d_moe_part, kEmbd, nb);
+      } else {
+        fs::MoeGu(ds, F.moe, D(L.ffn_gate_up_exps), L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                  d_h, d_ids8, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
+        Mark("moe_gu");
+        if (down_e)
+          fs::MoeDownE(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
+                       d_act8, d_ids8, d_wts8, d_moe_part, kEmbd, nb);
+        else
+          fs::MoeDown(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
+                      d_act8, d_ids8, d_wts8, d_moe, kEmbd, nb);
+      }
     } else {
       fs::RouteBuild(ds, d_ids8, 8, E, off_d, sorted_d);
       kk::MoeGemm(ds, static_cast<int>(L.ffn_gate_up_exps.type), D(L.ffn_gate_up_exps), 2 * nff,
@@ -1305,6 +1625,7 @@ struct Engine::Impl {
       ca.cur = cur;
       ca.blk = nullptr;
       pend.on = true;
+      pend.slot_idx = slot_idx;
       pend.a = ca;
     }
     Mark("moe_dn_tail");
@@ -1357,7 +1678,23 @@ struct Engine::Impl {
     for (int pass = 0; pass < static_cast<int>(cfg->n_passes); ++pass)
       for (int ip = static_cast<int>(cfg->core_start); ip < static_cast<int>(cfg->core_end); ++ip) visit_ip.push_back(ip);
     for (int ip = static_cast<int>(cfg->core_end); ip < static_cast<int>(cfg->n_phys); ++ip) visit_ip.push_back(ip);
-    for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip) DLayer(ip, ip, nullptr, bucket_ctx);
+    auto maybe_tap_d = [&](int v_id) {
+      if (!capture_taps || !eng->dspark_) return;
+      const auto& tv = eng->dspark_->target_visits();
+      for (int k = 0; k < 3; ++k) {
+        if (tv[k] == v_id) {
+          FlushPending();
+          Check(hipMemcpyAsync(d_taps[k], cur, static_cast<std::size_t>(nb) * kEmbd * 4,
+                               hipMemcpyDeviceToDevice, ds),
+                "dspark tap");
+        }
+      }
+    };
+    int v_id = 0;
+    for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip) {
+      maybe_tap_d(v_id++);
+      DLayer(ip, ip, nullptr, bucket_ctx);
+    }
     FlushPending();
     Check(hipMemcpyAsync(d_prelude, cur, nb * kEmbd * 4, hipMemcpyDeviceToDevice, ds), "prelude");
     const int prelude_n = d_ns;
@@ -1374,6 +1711,7 @@ struct Engine::Impl {
         d_ns = prelude_n;
       }
       for (int ip = static_cast<int>(cfg->core_start); ip < static_cast<int>(cfg->core_end); ++ip) {
+        maybe_tap_d(v_id++);
         if (pass == 0) {
           DLayer(ip, ip, nullptr, bucket_ctx);
         } else {
@@ -1391,10 +1729,17 @@ struct Engine::Impl {
         }
       }
     }
-    for (int ip = static_cast<int>(cfg->core_end); ip < static_cast<int>(cfg->n_phys); ++ip)
+    for (int ip = static_cast<int>(cfg->core_end); ip < static_cast<int>(cfg->n_phys); ++ip) {
+      maybe_tap_d(v_id++);
       DLayer(ip, ip, nullptr, bucket_ctx);
+    }
     DMix(cur, DS(w->output_res_query), 1, d_mixf);
     kk::RmsNorm(ds, d_mixf, kEmbd, DS(w->output_norm), d_hn, kEmbd, kEmbd, nb, cfg->rms_eps);
+    if (capture_taps && eng->dspark_) {
+      Check(hipMemcpyAsync(d_taps[3], d_hn, static_cast<std::size_t>(nb) * kEmbd * 4,
+                           hipMemcpyDeviceToDevice, ds),
+            "dspark tap3");
+    }
     const int V = static_cast<int>(cfg->n_vocab_text);
     if (head_fast) {
       fs::GemvQ8(ds, kEmbd, D(w->output), d_hn, logits_d, V, cfg->logit_softcap, nb);
@@ -1421,7 +1766,7 @@ struct Engine::Impl {
       (void)hipGetLastError();
       if (failed_graphs.insert(key).second)
         std::fprintf(stderr, "inkling2: decode graph capture could not start for context bucket %d, width %d; those steps run without a graph\n",
-                     ctx, key % 8);
+                     ctx, key % 32);
       return graphs.end();
     }
     bool ok = true;
@@ -1439,7 +1784,7 @@ struct Engine::Impl {
     if (!ok) {
       if (failed_graphs.insert(key).second)
         std::fprintf(stderr, "inkling2: decode graph capture failed for context bucket %d, width %d; those steps run without a graph\n",
-                     ctx, key % 8);
+                     ctx, key % 32);
       return graphs.end();
     }
     return graphs.emplace(key, ex).first;
@@ -1461,7 +1806,36 @@ struct Engine::Impl {
 
   /// One decode step of `n` (<= kMaxB) distinct sessions, one token each, as one graph launch: the
   /// weights are read once for all tokens.
+  std::map<int, hipGraphExec_t>::iterator CaptureVerifyGraph(int ctx, int key) {
+    const std::unique_lock<std::shared_mutex> gate(CaptureGate());
+    if (hipStreamBeginCapture(ds, hipStreamCaptureModeThreadLocal) != hipSuccess) {
+      (void)hipGetLastError();
+      failed_verify_graphs.insert(key);
+      return verify_graphs.end();
+    }
+    bool ok = true;
+    try {
+      BuildDecode(ctx);
+    } catch (const std::exception&) {
+      ok = false;
+    }
+    hipGraph_t g = nullptr;
+    if (hipStreamEndCapture(ds, &g) != hipSuccess || g == nullptr) ok = false;
+    hipGraphExec_t ex = nullptr;
+    if (ok && hipGraphInstantiateWithFlags(&ex, g, 0) != hipSuccess) ok = false;
+    if (g) (void)hipGraphDestroy(g);
+    (void)hipGetLastError();
+    if (!ok) {
+      failed_verify_graphs.insert(key);
+      return verify_graphs.end();
+    }
+    return verify_graphs.emplace(key, ex).first;
+  }
+
   void DecodeN(Session* const* sess, const std::int32_t* tokens, std::vector<float>* const* outs, int n) {
+    seq_verify = false;
+    const bool tap_single = (n == 1 && eng->dspark_ != nullptr && sess[0]->dspark_ready());
+    capture_taps = tap_single;
     nb = n;
     int maxpos = 0;
     std::int32_t step[2 * kMaxB] = {};
@@ -1472,23 +1846,27 @@ struct Engine::Impl {
       step[kMaxB + b] = pos;
     }
     const int ctx = BucketCtx(maxpos);
-    // M2: the cache adapter writes state on the default stream; `ds` is non-blocking, so order it.
     Check(hipStreamSynchronize(s), "pre-decode sync");
     Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds), "step");
     for (int b = 0; b < n; ++b)
       Check(hipMemcpyAsync(d_tbl + b * 48, sess[b]->tbl_, 48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice, ds),
             "slot table");
     if (use_graph) {
-      const int key = ctx * 8 + n;
+      const int key = ctx * 64 + (capture_taps ? 32 : 0) + n;
       auto it = graphs.find(key);
       if (it == graphs.end() && failed_graphs.count(key) == 0) it = CaptureGraph(ctx, key);
       if (it != graphs.end()) {
         Check(hipGraphLaunch(it->second, ds), "graph launch");
       } else {
-        BuildDecode(ctx);  // capture was invalidated (see CaptureGraph): run this step eagerly; a failed key is not retried
+        BuildDecode(ctx);
       }
     } else {
       BuildDecode(ctx);
+    }
+    if (tap_single) {
+      const float* taps[4] = {d_taps[0], d_taps[1], d_taps[2], d_taps[3]};
+      eng->dspark_->UpdateContext(ds, *sess[0]->dspark, static_cast<int>(sess[0]->pos_), 1, taps, 1);
+      sess[0]->dspark_synced_pos_ = sess[0]->pos_ + 1;
     }
     const std::size_t V = cfg->n_vocab_text;
     for (int b = 0; b < n; ++b) {
@@ -1497,7 +1875,148 @@ struct Engine::Impl {
     }
     Check(hipStreamSynchronize(ds), "decode sync");
     ProfFlush();
-    for (int b = 0; b < n; ++b) sess[b]->pos_ += 1;
+    for (int b = 0; b < n; ++b) {
+      if (n > 1 && sess[b]->dspark != nullptr) sess[b]->InvalidateDspark();
+      sess[b]->pos_ += 1;
+    }
+    capture_taps = false;
+    nb = 1;
+  }
+
+  void VerifySeqRun(Session& ss, std::span<const std::int32_t> tokens) {
+    const int k = static_cast<int>(tokens.size());
+    seq_verify = true;
+    capture_taps = (eng->dspark_ != nullptr && ss.dspark_ready());
+    nb = k;
+    const int pos0 = static_cast<int>(ss.pos_);
+    const int maxpos = pos0 + k - 1;
+    std::int32_t step[2 * kMaxB] = {};
+    for (int b = 0; b < k; ++b) {
+      step[b] = tokens[b];
+      step[kMaxB + b] = pos0 + b;
+    }
+    const int ctx = BucketCtx(maxpos);
+    Check(hipStreamSynchronize(s), "pre-verify sync");
+    Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds), "verify step");
+    for (int b = 0; b < k; ++b)
+      Check(hipMemcpyAsync(d_tbl + b * 48, ss.tbl_, 48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice, ds),
+            "verify slot table");
+    const bool use_vgraph = use_graph && (std::getenv("INKLING2_DSPARK_NOGRAPH") == nullptr);
+    if (use_vgraph) {
+      const int key = ctx * 64 + (capture_taps ? 32 : 0) + k;
+      auto it = verify_graphs.find(key);
+      if (it == verify_graphs.end() && failed_verify_graphs.count(key) == 0) it = CaptureVerifyGraph(ctx, key);
+      if (it != verify_graphs.end()) {
+        Check(hipGraphLaunch(it->second, ds), "verify graph launch");
+      } else {
+        BuildDecode(ctx);
+      }
+    } else {
+      BuildDecode(ctx);
+    }
+    if (capture_taps) {
+      const float* taps[4] = {d_taps[0], d_taps[1], d_taps[2], d_taps[3]};
+      eng->dspark_->UpdateContext(ds, *ss.dspark, pos0, k, taps, k);
+    }
+  }
+
+  void VerifySeq(Session& ss, std::span<const std::int32_t> tokens, std::vector<float>& all_logits) {
+    VerifySeqRun(ss, tokens);
+    const int k = static_cast<int>(tokens.size());
+    const std::size_t V = cfg->n_vocab_text;
+    all_logits.resize(static_cast<std::size_t>(k) * V);
+    Check(hipMemcpyAsync(all_logits.data(), logits_d, all_logits.size() * 4, hipMemcpyDeviceToHost, ds),
+          "verify logits copy");
+    Check(hipStreamSynchronize(ds), "verify sync");
+    ProfFlush();
+    capture_taps = false;
+    seq_verify = false;
+    nb = 1;
+  }
+
+  void VerifyTreeRun(Session& ss, std::span<const std::int32_t> tokens, std::span<const int> parents) {
+    const int k = static_cast<int>(tokens.size());
+    tree_verify = true;
+    seq_verify = false;
+    capture_taps = (eng->dspark_ != nullptr && ss.dspark_ready());
+    nb = k;
+    const int pos0 = static_cast<int>(ss.pos_);
+    fs::TreeVerifyMeta meta{};
+    meta.pos0 = pos0;
+    int maxpos = pos0;
+    std::int32_t step[2 * kMaxB] = {};
+    for (int m = 0; m < k; ++m) {
+      const int par = parents[m];
+      meta.depth[m] = (m == 0) ? 0 : (meta.depth[par] + 1);
+      meta.pos[m] = pos0 + meta.depth[m];
+      maxpos = std::max(maxpos, meta.pos[m]);
+      step[m] = tokens[m];
+      step[kMaxB + m] = meta.pos[m];
+      int p1 = (m == 0) ? -1 : par;
+      int p2 = (p1 >= 0) ? ((p1 == 0) ? -1 : parents[p1]) : (p1 - 1);
+      int p3 = (p2 >= 0) ? ((p2 == 0) ? -1 : parents[p2]) : (p2 - 1);
+      meta.anc3[m][0] = p1;
+      meta.anc3[m][1] = p2;
+      meta.anc3[m][2] = p3;
+      int cur = m;
+      for (int dep = meta.depth[m]; dep >= 0; --dep) {
+        meta.anc_by_dep[m][dep] = cur;
+        if (dep > 0) cur = parents[cur];
+      }
+    }
+    const int ctx = BucketCtx(maxpos);
+    Check(hipStreamSynchronize(s), "pre-tree-verify sync");
+    Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds), "tree step");
+    Check(hipMemcpyAsync(d_tree_meta, &meta, sizeof meta, hipMemcpyHostToDevice, ds), "tree meta");
+    for (int b = 0; b < k; ++b)
+      Check(hipMemcpyAsync(d_tbl + b * 48, ss.tbl_, 48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice, ds),
+            "tree slot table");
+    const bool use_vgraph = use_graph && (std::getenv("INKLING2_DSPARK_NOGRAPH") == nullptr);
+    if (use_vgraph) {
+      const int key = -(ctx * 64 + (capture_taps ? 32 : 0) + k + 1);
+      auto it = verify_graphs.find(key);
+      if (it == verify_graphs.end() && failed_verify_graphs.count(key) == 0) it = CaptureVerifyGraph(ctx, key);
+      if (it != verify_graphs.end()) {
+        Check(hipGraphLaunch(it->second, ds), "tree verify graph launch");
+      } else {
+        BuildDecode(ctx);
+      }
+    } else {
+      BuildDecode(ctx);
+    }
+  }
+
+  void VerifyTreeGreedy(Session& ss, std::span<const std::int32_t> tokens, std::span<const int> parents,
+                        std::vector<std::int32_t>& out_argmax_ids) {
+    VerifyTreeRun(ss, tokens, parents);
+    const int k = static_cast<int>(tokens.size());
+    const int V = static_cast<int>(cfg->n_vocab_text);
+    fs::ArgmaxRows(ds, logits_d, k, V, d_argmax_v, d_argmax_i, d_argmax_out);
+    out_argmax_ids.resize(static_cast<std::size_t>(k));
+    Check(hipMemcpyAsync(out_argmax_ids.data(), d_argmax_out, static_cast<std::size_t>(k) * sizeof(int),
+                         hipMemcpyDeviceToHost, ds),
+          "tree verify argmax copy");
+    Check(hipStreamSynchronize(ds), "tree verify greedy sync");
+    ProfFlush();
+    capture_taps = false;
+    tree_verify = false;
+    nb = 1;
+  }
+
+  void VerifySeqGreedy(Session& ss, std::span<const std::int32_t> tokens,
+                       std::vector<std::int32_t>& out_argmax_ids) {
+    VerifySeqRun(ss, tokens);
+    const int k = static_cast<int>(tokens.size());
+    const int V = static_cast<int>(cfg->n_vocab_text);
+    fs::ArgmaxRows(ds, logits_d, k, V, d_argmax_v, d_argmax_i, d_argmax_out);
+    out_argmax_ids.resize(static_cast<std::size_t>(k));
+    Check(hipMemcpyAsync(out_argmax_ids.data(), d_argmax_out, static_cast<std::size_t>(k) * sizeof(int),
+                         hipMemcpyDeviceToHost, ds),
+          "verify argmax copy");
+    Check(hipStreamSynchronize(ds), "verify greedy sync");
+    ProfFlush();
+    capture_taps = false;
+    seq_verify = false;
     nb = 1;
   }
 
@@ -1514,6 +2033,7 @@ struct Engine::Impl {
               const LogitsSink& sink, YieldRun* yr = nullptr) {
     T = static_cast<int>(tok.size());
     pos0 = static_cast<int>(ss.pos_);
+    PMark("p_ub_init");
     Check(hipMemcpyAsync(tok_d, tok.data(), tok.size() * 4, hipMemcpyHostToDevice, s),
           "token copy");
     kk::EmbedRows(s, static_cast<int>(w->token_embd.type), D(w->token_embd), kEmbd, tok_d, T, cur,
@@ -1529,9 +2049,32 @@ struct Engine::Impl {
     }
     kk::LogScale(s, tau, pos0, T, static_cast<float>(cfg->log_scale_floor), cfg->log_scale_alpha);
     nblocks = 0;
-    if (fast_prefill) UploadDenseItems();
+    if (fast_prefill && !fast_wmma_p) UploadDenseItems();
+    const bool ds_sync = (eng->dspark_ != nullptr && ss.dspark != nullptr &&
+                          ss.dspark_synced_pos_ == static_cast<std::size_t>(pos0));
+    if (ds_sync && p_taps_cap < T) {
+      for (int i = 0; i < 4; ++i) {
+        if (p_taps[i]) (void)hipFree(p_taps[i]);
+        p_taps[i] = static_cast<float*>(AllocDevice(static_cast<std::size_t>(U) * kEmbd * 4, "prefill taps"));
+        scratch_allocs.push_back(p_taps[i]);
+      }
+      p_taps_cap = U;
+    }
+    auto maybe_ptap = [&](int v_idx) {
+      if (!ds_sync) return;
+      const auto& tv = eng->dspark_->target_visits();
+      for (int k = 0; k < 3; ++k) {
+        if (tv[k] == v_idx) {
+          Check(hipMemcpyAsync(p_taps[k], cur, static_cast<std::size_t>(T) * kEmbd * 4,
+                               hipMemcpyDeviceToDevice, s),
+                "prefill tap");
+        }
+      }
+    };
+
     int visit = 0;
     for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip) {
+      maybe_ptap(visit);
       Layer(ss, ip, ip, nullptr);
       Tap(visit++, "l_out");
       MaybeYield(yr, true);  // M2 hook
@@ -1550,13 +2093,25 @@ struct Engine::Impl {
       }
       for (int ip = static_cast<int>(cfg->core_start); ip < static_cast<int>(cfg->core_end);
            ++ip) {
+        maybe_ptap(visit);
         if (pass == 0) {
           Layer(ss, ip, ip, nullptr);
         } else {
-          kk::MixStates st{};
-          for (int i = 0; i < bank_n; ++i) st.ptr[st.n++] = bank[i];
-          st.ptr[st.n++] = bankout;
-          kk::Mix(s, st, msgq[ip], 4, kEmbd, T, msgs, cfg->rms_eps);
+          if (fast_prefill && fast_msg_mix) {
+            fs::MixJob mj{};
+            for (int i = 0; i < bank_n; ++i) mj.st[mj.n++] = bank[i];
+            mj.st[mj.n++] = bankout;
+            mj.query = msgq[ip];
+            mj.out = msgs;
+            mj.nq = 4;
+            mj.ntok = T;
+            fs::Mix(s, mj, cfg->rms_eps);
+          } else {
+            kk::MixStates st{};
+            for (int i = 0; i < bank_n; ++i) st.ptr[st.n++] = bank[i];
+            st.ptr[st.n++] = bankout;
+            kk::Mix(s, st, msgq[ip], 4, kEmbd, T, msgs, cfg->rms_eps);
+          }
           const int slot = static_cast<int>(cfg->n_phys) + (pass - 1) * core_len +
                            (ip - static_cast<int>(cfg->core_start));
           Layer(ss, ip, slot, msgs);
@@ -1566,20 +2121,63 @@ struct Engine::Impl {
       }
     }
     for (int ip = static_cast<int>(cfg->core_end); ip < static_cast<int>(cfg->n_phys); ++ip) {
+      maybe_ptap(visit);
       Layer(ss, ip, ip, nullptr);
       Tap(visit++, "l_out");
       if (visit < 48) MaybeYield(yr, true);  // M2 hook (the last visit is followed by the head)
     }
     ss.pos_ += T;
-    PFlush();
-    if (!last_ubatch && !sink) return;
+    if (!last_ubatch && !sink && !ds_sync) {
+      PFlush();
+      return;
+    }
 
-    // output: attention-residual mix, norm, lm head, soft cap, crop
-    kk::Mix(s, States(cur), DF(w->output_res_query), 1, kEmbd, T, mixf, cfg->rms_eps);
-    kk::RmsNorm(s, mixf, kEmbd, DF(w->output_norm), hn, kEmbd, kEmbd, T, cfg->rms_eps);
+    // output: attention-residual mix, norm, (DSpark ctx capture), lm head, soft cap, crop
+    if (fast_prefill && fast_msg_mix) {
+      fs::MixJob mj{};
+      kk::MixStates st = States(cur);
+      for (int i = 0; i < st.n; ++i) mj.st[mj.n++] = st.ptr[i];
+      mj.query = DF(w->output_res_query);
+      mj.nq = 1;
+      mj.ntok = T;
+      mj.outq[0] = hn;
+      mj.nw[0] = DF(w->output_norm);
+      fs::Mix(s, mj, cfg->rms_eps);
+    } else {
+      kk::Mix(s, States(cur), DF(w->output_res_query), 1, kEmbd, T, mixf, cfg->rms_eps);
+      kk::RmsNorm(s, mixf, kEmbd, DF(w->output_norm), hn, kEmbd, kEmbd, T, cfg->rms_eps);
+    }
+    PMark("p_out_norm");
+    if (ds_sync) {
+      const float* ptaps[4] = {p_taps[0], p_taps[1], p_taps[2], hn};
+      eng->dspark_->UpdateContext(s, *ss.dspark, pos0, T, ptaps, U);
+      ss.dspark_synced_pos_ = static_cast<std::size_t>(pos0 + T);
+      PMark("p_dspark");
+    }
+    if (!last_ubatch && !sink) {
+      PFlush();
+      return;
+    }
     const int V = static_cast<int>(cfg->n_vocab_text);
     auto chunk = [&](int a, int n, std::vector<float>* host) {
-      G(w->output, hn + static_cast<std::size_t>(a) * kEmbd, kEmbd, logits_d, V, n, V);
+      const float* xp = hn + static_cast<std::size_t>(a) * kEmbd;
+      if (n == 1 && fast_prefill && fast_head_p && head_fast) {
+        fs::GemvQ8ExactSoftcap(s, D(w->output), V, kEmbd, xp, logits_d, cfg->logit_softcap);
+        host->resize(V);
+        if (h_logits_pinned && h_logits_cap >= V) {
+          Check(hipMemcpyAsync(h_logits_pinned, logits_d, static_cast<std::size_t>(V) * 4,
+                               hipMemcpyDeviceToHost, s),
+                "logits copy pinned");
+          Check(hipStreamSynchronize(s), "logits sync");
+          std::memcpy(host->data(), h_logits_pinned, static_cast<std::size_t>(V) * 4);
+        } else {
+          Check(hipMemcpyAsync(host->data(), logits_d, host->size() * 4, hipMemcpyDeviceToHost, s),
+                "logits copy");
+          Check(hipStreamSynchronize(s), "logits sync");
+        }
+        return;
+      }
+      G(w->output, xp, kEmbd, logits_d, V, n, V);
       kk::Softcap(s, logits_d, static_cast<long>(n) * V, cfg->logit_softcap);
       host->resize(static_cast<std::size_t>(n) * V);
       Check(hipMemcpyAsync(host->data(), logits_d, host->size() * 4, hipMemcpyDeviceToHost, s),
@@ -1598,6 +2196,8 @@ struct Engine::Impl {
       chunk(T - 1, 1, &host);
       ss.logits_ = std::move(host);
     }
+    PMark("p_head");
+    PFlush();
   }
 };
 
@@ -1653,8 +2253,29 @@ std::unique_ptr<Engine> Engine::Create(std::shared_ptr<const core::GgufReader> r
 std::size_t Engine::session_bytes() const {
   const std::size_t kv_row = 2 * kKV * 2;  // K and V, f16
   const std::size_t ring = 1024 + ubatch_;
-  return 8 * kv_row * max_context_ + 40 * kv_row * ring +
-         48 * static_cast<std::size_t>(kConvChannels) * 3 * 4;
+  std::size_t b = 8 * kv_row * max_context_ + 40 * kv_row * ring +
+                  48 * static_cast<std::size_t>(kConvChannels) * 3 * 4;
+  if (dspark_) b += dspark_->session_bytes();
+  return b;
+}
+
+bool Engine::AttachDspark(const std::string& gguf_path, std::string* error) {
+  if (!impl_->head_fast) {
+    if (error) *error = "inkling2 dspark: target lm_head must be Q8_0";
+    return false;
+  }
+  auto ds = DsparkEngine::Load(gguf_path, impl_->D(weights_.output),
+                               static_cast<int>(weights_.config.n_vocab_text), max_context_, error);
+  if (!ds) return false;
+  dspark_ = std::move(ds);
+  const std::size_t snap_floats =
+      kMaxVerify * 48 * static_cast<std::size_t>(kConvChannels) * 3;
+  impl_->d_conv_snap = static_cast<float*>(AllocDevice(snap_floats * 4, "conv snap"));
+  impl_->scratch_allocs.push_back(impl_->d_conv_snap);
+  impl_->d_tree_conv_rec = static_cast<float*>(AllocDevice(kMaxVerify * 48 * static_cast<std::size_t>(kConvChannels) * 4, "tree conv rec"));
+  impl_->scratch_allocs.push_back(impl_->d_tree_conv_rec);
+  impl_->d_dspark_emb_raw = impl_->NewBuf(kEmbd);
+  return true;
 }
 
 std::unique_ptr<Session> Engine::NewSession() {
@@ -1679,6 +2300,10 @@ std::unique_ptr<Session> Engine::NewSession() {
     s->tbl_ = AllocDevice(sizeof host, "slot table");
     Check(hipMemcpy(s->tbl_, host, sizeof host, hipMemcpyHostToDevice), "slot table");
   }
+  if (dspark_) {
+    s->dspark = dspark_->NewSessionState();
+    s->bytes_ += s->dspark->bytes;
+  }
   gate.unlock();
   Reset(*s);
   return s;
@@ -1691,6 +2316,8 @@ void Engine::Reset(Session& s) {
       Check(hipMemset(sl.conv, 0, kConvChannels * 3 * 4), "conv reset");
   }
   s.pos_ = 0;
+  s.dspark_synced_pos_ = 0;
+  s.InvalidateArgmax();
   s.logits_.clear();
 }
 
@@ -1699,7 +2326,7 @@ bool Engine::batch_capable() const {
 }
 
 void Engine::DecodeBatch(std::span<Session* const> sessions, std::span<const std::int32_t> tokens) {
-  if (sessions.size() != tokens.size() || sessions.size() > static_cast<std::size_t>(Impl::kMaxB))
+  if (sessions.size() != tokens.size() || sessions.size() > kMaxDecodeBatch)
     throw std::runtime_error("inkling2: bad decode batch");
   const std::lock_guard lock(mutex_);
   for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -1712,6 +2339,7 @@ void Engine::DecodeBatch(std::span<Session* const> sessions, std::span<const std
   }
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     Session& s = *sessions[i];
+    s.InvalidateArgmax();
     if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);  // M2 hook
   }
   if (sessions.size() >= 2 && batch_capable()) {
@@ -1731,6 +2359,7 @@ void Engine::Synchronize() {
 void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, const LogitsSink& sink,
                      const PrefillYield* yield, std::span<const InputRows> rows) {
   std::unique_lock<std::mutex> lock(mutex_);
+  s.InvalidateArgmax();
   if (s.pos_ + tokens.size() > max_context_)
     throw std::runtime_error("inkling2: context exhausted");
   for (auto t : tokens)
@@ -1770,6 +2399,267 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, const Log
     if (yr != nullptr && done < tokens.size()) impl_->MaybeYield(yr, false);  // between ubatches
   }
   Check(hipStreamSynchronize(impl_->s), "forward sync");
+}
+
+void Engine::DraftTokens(Session& s, std::int32_t anchor_tok, int n_draft,
+                         std::vector<std::int32_t>& out_ids) {
+  const std::lock_guard lock(mutex_);
+  if (!dspark_ || !s.dspark_ready() || s.pos_ < 1)
+    throw std::runtime_error("inkling2: DraftTokens called when DSpark state is not ready");
+  if (n_draft <= 0 || n_draft > DsparkEngine::kMaxDraft)
+    throw std::invalid_argument("dspark DraftTokens invalid n_draft");
+  out_ids.resize(static_cast<std::size_t>(n_draft));
+
+  auto run_body = [&]() {
+    kk::EmbedRows(impl_->ds, static_cast<int>(weights_.token_embd.type),
+                  impl_->D(weights_.token_embd), kEmbd, dspark_->tok_dev_ptr(), 1,
+                  impl_->d_dspark_emb_raw, kEmbd);
+    kk::RmsNorm(impl_->ds, impl_->d_dspark_emb_raw, kEmbd, impl_->DF(weights_.token_embd_norm),
+                dspark_->cur_slot0_ptr(), kEmbd, kEmbd, 1, weights_.config.rms_eps);
+    dspark_->DraftBody(impl_->ds, n_draft);
+  };
+
+  dspark_->PrepareDraftCall(impl_->ds, *s.dspark, anchor_tok, static_cast<int>(s.pos_));
+  const bool use_dg = impl_->use_graph && impl_->dspark_graph &&
+                        (std::getenv("INKLING2_DSPARK_NOGRAPH") == nullptr);
+  if (use_dg) {
+    auto it = impl_->draft_graphs.find(n_draft);
+    if (it == impl_->draft_graphs.end() && impl_->failed_draft_graphs.count(n_draft) == 0) {
+      const std::unique_lock<std::shared_mutex> gate(CaptureGate());
+      if (hipStreamBeginCapture(impl_->ds, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+        bool ok = true;
+        try {
+          run_body();
+        } catch (...) {
+          ok = false;
+        }
+        hipGraph_t g = nullptr;
+        if (hipStreamEndCapture(impl_->ds, &g) != hipSuccess || g == nullptr) ok = false;
+        hipGraphExec_t ex = nullptr;
+        if (ok && hipGraphInstantiateWithFlags(&ex, g, 0) != hipSuccess) ok = false;
+        if (g) (void)hipGraphDestroy(g);
+        (void)hipGetLastError();
+        if (ok) {
+          it = impl_->draft_graphs.emplace(n_draft, ex).first;
+        } else {
+          impl_->failed_draft_graphs.insert(n_draft);
+          std::fprintf(stderr, "inkling2: dspark draft graph capture failed for n_draft=%d\n", n_draft);
+        }
+      } else {
+        (void)hipGetLastError();
+        impl_->failed_draft_graphs.insert(n_draft);
+      }
+    }
+    if (it != impl_->draft_graphs.end()) {
+      Check(hipGraphLaunch(it->second, impl_->ds), "draft graph launch");
+    } else {
+      run_body();
+    }
+  } else {
+    run_body();
+  }
+  Check(hipMemcpyAsync(out_ids.data(), dspark_->tok_dev_ptr() + 1,
+                       static_cast<std::size_t>(n_draft) * sizeof(std::int32_t),
+                       hipMemcpyDeviceToHost, impl_->ds),
+        "draft out copy");
+  Check(hipStreamSynchronize(impl_->ds), "draft sync");
+}
+
+void Engine::DraftTree(Session& s, std::int32_t anchor_tok, int beam_steps,
+                       std::vector<dspark::BeamNode>& out_pool) {
+  const std::lock_guard lock(mutex_);
+  if (!dspark_ || !s.dspark_ready() || s.pos_ < 1)
+    throw std::runtime_error("inkling2: DraftTree called when DSpark state is not ready");
+  if (beam_steps <= 0 || beam_steps > DsparkEngine::kMaxDraft)
+    throw std::invalid_argument("dspark DraftTree invalid beam_steps");
+  const int n_nodes = 1 + beam_steps * DsparkEngine::kBeamW;
+  out_pool.resize(static_cast<std::size_t>(n_nodes));
+
+  auto run_body = [&]() {
+    kk::EmbedRows(impl_->ds, static_cast<int>(weights_.token_embd.type),
+                  impl_->D(weights_.token_embd), kEmbd, dspark_->tok_dev_ptr(), 1,
+                  impl_->d_dspark_emb_raw, kEmbd);
+    kk::RmsNorm(impl_->ds, impl_->d_dspark_emb_raw, kEmbd, impl_->DF(weights_.token_embd_norm),
+                dspark_->cur_slot0_ptr(), kEmbd, kEmbd, 1, weights_.config.rms_eps);
+    dspark_->DraftTreeBody(impl_->ds, beam_steps, weights_.config.logit_softcap);
+  };
+
+  dspark_->PrepareDraftCall(impl_->ds, *s.dspark, anchor_tok, static_cast<int>(s.pos_));
+  const bool use_dg = impl_->use_graph && impl_->dspark_graph &&
+                        (std::getenv("INKLING2_DSPARK_NOGRAPH") == nullptr);
+  const int graph_key = 100 + beam_steps;
+  if (use_dg) {
+    auto it = impl_->draft_graphs.find(graph_key);
+    if (it == impl_->draft_graphs.end() && impl_->failed_draft_graphs.count(graph_key) == 0) {
+      const std::unique_lock<std::shared_mutex> gate(CaptureGate());
+      if (hipStreamBeginCapture(impl_->ds, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+        bool ok = true;
+        try {
+          run_body();
+        } catch (...) {
+          ok = false;
+        }
+        hipGraph_t g = nullptr;
+        if (hipStreamEndCapture(impl_->ds, &g) != hipSuccess || g == nullptr) ok = false;
+        hipGraphExec_t ex = nullptr;
+        if (ok && hipGraphInstantiateWithFlags(&ex, g, 0) != hipSuccess) ok = false;
+        if (g) (void)hipGraphDestroy(g);
+        (void)hipGetLastError();
+        if (ok) {
+          it = impl_->draft_graphs.emplace(graph_key, ex).first;
+        } else {
+          impl_->failed_draft_graphs.insert(graph_key);
+          std::fprintf(stderr, "inkling2: dspark draft tree graph capture failed for beam_steps=%d\n",
+                       beam_steps);
+        }
+      } else {
+        (void)hipGetLastError();
+        impl_->failed_draft_graphs.insert(graph_key);
+      }
+    }
+    if (it != impl_->draft_graphs.end()) {
+      Check(hipGraphLaunch(it->second, impl_->ds), "draft tree graph launch");
+    } else {
+      run_body();
+    }
+  } else {
+    run_body();
+  }
+  Check(hipMemcpyAsync(out_pool.data(), dspark_->beam_pool_dev_ptr(),
+                       static_cast<std::size_t>(n_nodes) * sizeof(dspark::BeamNode),
+                       hipMemcpyDeviceToHost, impl_->ds),
+        "draft tree out copy");
+  Check(hipStreamSynchronize(impl_->ds), "draft tree sync");
+}
+
+void Engine::VerifyBlock(Session& s, std::span<const std::int32_t> tokens,
+                         std::vector<float>& all_logits) {
+  const std::lock_guard lock(mutex_);
+  if (tokens.empty() || tokens.size() > kMaxVerify)
+    throw std::runtime_error("inkling2: bad verify block width");
+  if (s.pos_ + tokens.size() > max_context_)
+    throw std::runtime_error("inkling2: context exhausted");
+  for (auto t : tokens)
+    if (t < 0 || static_cast<std::uint32_t>(t) >= weights_.config.n_vocab_text)
+      throw std::runtime_error("inkling2: token id out of range");
+  if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + tokens.size());
+  s.InvalidateArgmax();
+  impl_->VerifySeq(s, tokens, all_logits);
+}
+
+void Engine::VerifyBlockGreedy(Session& s, std::span<const std::int32_t> tokens,
+                               std::vector<std::int32_t>& out_argmax_ids) {
+  const std::lock_guard lock(mutex_);
+  if (tokens.empty() || tokens.size() > kMaxVerify)
+    throw std::runtime_error("inkling2: bad verify block width");
+  if (s.pos_ + tokens.size() > max_context_)
+    throw std::runtime_error("inkling2: context exhausted");
+  for (auto t : tokens)
+    if (t < 0 || static_cast<std::uint32_t>(t) >= weights_.config.n_vocab_text)
+      throw std::runtime_error("inkling2: token id out of range");
+  if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + tokens.size());
+  s.InvalidateArgmax();
+  impl_->VerifySeqGreedy(s, tokens, out_argmax_ids);
+}
+
+void Engine::CommitVerified(Session& s, std::size_t pos0, std::size_t accepted,
+                            std::size_t total_verified, const float* accepted_logits) {
+  const std::lock_guard lock(mutex_);
+  if (accepted == 0 || accepted > total_verified || total_verified > kMaxVerify)
+    throw std::runtime_error("inkling2: invalid CommitVerified count");
+  if (accepted < total_verified) {
+    const std::size_t snap_slot_floats = 48 * static_cast<std::size_t>(kConvChannels) * 3;
+    fs::RestoreConvSnap(impl_->ds, static_cast<const fs::SlotEntry*>(s.tbl_),
+                        impl_->d_conv_snap + (accepted - 1) * snap_slot_floats);
+    Check(hipStreamSynchronize(impl_->ds), "restore conv snap");
+  }
+  s.pos_ = pos0 + accepted;
+  s.InvalidateArgmax();
+  if (s.dspark != nullptr && s.dspark_synced_pos_ == pos0) {
+    s.dspark_synced_pos_ = pos0 + accepted;
+  }
+  const std::size_t V = weights_.config.n_vocab_text;
+  s.logits_.resize(V);
+  std::memcpy(s.logits_.data(), accepted_logits, V * sizeof(float));
+}
+
+void Engine::CommitVerifiedFromDevice(Session& s, std::size_t pos0, std::size_t accepted,
+                                      std::size_t total_verified, std::int32_t last_argmax_tok) {
+  const std::lock_guard lock(mutex_);
+  if (accepted == 0 || accepted > total_verified || total_verified > kMaxVerify)
+    throw std::runtime_error("inkling2: invalid CommitVerifiedFromDevice count");
+  if (accepted < total_verified) {
+    const std::size_t snap_slot_floats = 48 * static_cast<std::size_t>(kConvChannels) * 3;
+    fs::RestoreConvSnap(impl_->ds, static_cast<const fs::SlotEntry*>(s.tbl_),
+                        impl_->d_conv_snap + (accepted - 1) * snap_slot_floats);
+  }
+  const std::size_t V = weights_.config.n_vocab_text;
+  s.logits_.resize(V);
+  Check(hipMemcpyAsync(s.logits_.data(), impl_->logits_d + (accepted - 1) * V, V * sizeof(float),
+                       hipMemcpyDeviceToHost, impl_->ds),
+        "commit winning logits");
+  Check(hipStreamSynchronize(impl_->ds), "commit verified sync");
+  s.pos_ = pos0 + accepted;
+  s.last_argmax_ = last_argmax_tok;
+  s.last_argmax_pos_ = s.pos_;
+  if (s.dspark != nullptr && s.dspark_synced_pos_ == pos0) {
+    s.dspark_synced_pos_ = pos0 + accepted;
+  }
+}
+
+void Engine::VerifyTreeGreedy(Session& s, std::span<const std::int32_t> tokens,
+                              std::span<const int> parents, std::vector<std::int32_t>& out_argmax_ids) {
+  const std::lock_guard lock(mutex_);
+  if (tokens.empty() || tokens.size() > kMaxVerify || parents.size() != tokens.size())
+    throw std::runtime_error("inkling2: bad tree verify width");
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= weights_.config.n_vocab_text)
+      throw std::runtime_error("inkling2: token id out of range");
+    if ((i == 0 && parents[i] != -1) || (i > 0 && (parents[i] < 0 || parents[i] >= static_cast<int>(i))))
+      throw std::runtime_error("inkling2: invalid tree parent");
+  }
+  int max_dep = 0;
+  std::vector<int> dep(tokens.size(), 0);
+  for (std::size_t i = 1; i < tokens.size(); ++i) {
+    dep[i] = dep[parents[i]] + 1;
+    max_dep = std::max(max_dep, dep[i]);
+  }
+  if (s.pos_ + static_cast<std::size_t>(max_dep) + 1 > max_context_)
+    throw std::runtime_error("inkling2: context exhausted");
+  if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + static_cast<std::size_t>(max_dep) + 1);
+  s.InvalidateArgmax();
+  impl_->VerifyTreeGreedy(s, tokens, parents, out_argmax_ids);
+}
+
+void Engine::CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::span<const int> win_nodes,
+                                          std::int32_t last_argmax_tok) {
+  const std::lock_guard lock(mutex_);
+  const std::size_t accepted = win_nodes.size();
+  if (accepted == 0 || accepted > kMaxVerify)
+    throw std::runtime_error("inkling2: invalid CommitTreeVerifiedFromDevice count");
+  fs::WinCommitArgs wa{};
+  wa.n_acc = static_cast<int>(accepted);
+  wa.pos0 = static_cast<int>(pos0);
+  for (std::size_t i = 0; i < accepted; ++i) wa.win_nodes[i] = win_nodes[i];
+  const bool update_ds = (dspark_ != nullptr && s.dspark != nullptr && s.dspark_synced_pos_ == pos0);
+  float* const dst_taps[4] = {impl_->d_win_taps[0], impl_->d_win_taps[1], impl_->d_win_taps[2], impl_->d_win_taps[3]};
+  const float* const src_taps[4] = {impl_->d_taps[0], impl_->d_taps[1], impl_->d_taps[2], impl_->d_taps[3]};
+  fs::CommitTreeWin(impl_->ds, static_cast<const fs::SlotEntry*>(s.tbl_), impl_->d_tree_conv_rec, wa,
+                    update_ds ? dst_taps : nullptr, update_ds ? src_taps : nullptr);
+  if (update_ds) {
+    dspark_->UpdateContext(impl_->ds, *s.dspark, static_cast<int>(pos0), wa.n_acc, dst_taps, wa.n_acc);
+    s.dspark_synced_pos_ = pos0 + accepted;
+  }
+  const int win_last = win_nodes.back();
+  const std::size_t V = weights_.config.n_vocab_text;
+  s.logits_.resize(V);
+  Check(hipMemcpyAsync(s.logits_.data(), impl_->logits_d + static_cast<std::size_t>(win_last) * V,
+                       V * sizeof(float), hipMemcpyDeviceToHost, impl_->ds),
+        "commit winning tree logits");
+  Check(hipStreamSynchronize(impl_->ds), "commit tree sync");
+  s.pos_ = pos0 + accepted;
+  s.last_argmax_ = last_argmax_tok;
+  s.last_argmax_pos_ = s.pos_;
 }
 
 }  // namespace gufo::models::inkling2
