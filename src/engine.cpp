@@ -486,9 +486,9 @@ struct Engine::Impl {
     sorted_d = NewInts(u * 8);
     logits_d = NewBuf(static_cast<std::size_t>(kLogitChunk) * cfg->n_vocab_text);
     if (hipHostMalloc(reinterpret_cast<void**>(&h_logits_pinned),
-                      static_cast<std::size_t>(cfg->n_vocab_text) * sizeof(float),
+                      static_cast<std::size_t>(kMaxB) * cfg->n_vocab_text * sizeof(float),
                       hipHostMallocDefault) == hipSuccess) {
-      h_logits_cap = static_cast<int>(cfg->n_vocab_text);
+      h_logits_cap = static_cast<int>(kMaxB * cfg->n_vocab_text);
     } else {
       h_logits_pinned = nullptr;
       (void)hipGetLastError();
@@ -1713,8 +1713,8 @@ struct Engine::Impl {
       for (int ip = static_cast<int>(cfg->core_start); ip < static_cast<int>(cfg->core_end); ++ip) visit_ip.push_back(ip);
     for (int ip = static_cast<int>(cfg->core_end); ip < static_cast<int>(cfg->n_phys); ++ip) visit_ip.push_back(ip);
     auto maybe_tap_d = [&](int v_id) {
-      if (!capture_taps || !eng->dspark_) return;
-      const auto& tv = eng->dspark_->target_visits();
+      if (!capture_taps || (!eng->dspark_ && !eng->dflash2_)) return;
+      const auto& tv = eng->dflash2_ ? eng->dflash2_->target_visits() : eng->dspark_->target_visits();
       for (int k = 0; k < 3; ++k) {
         if (tv[k] == v_id) {
           FlushPending();
@@ -1769,10 +1769,10 @@ struct Engine::Impl {
     }
     DMix(cur, DS(w->output_res_query), 1, d_mixf);
     kk::RmsNorm(ds, d_mixf, kEmbd, DS(w->output_norm), d_hn, kEmbd, kEmbd, nb, cfg->rms_eps);
-    if (capture_taps && eng->dspark_) {
+    if (capture_taps && (eng->dspark_ || eng->dflash2_)) {
       Check(hipMemcpyAsync(d_taps[3], d_hn, static_cast<std::size_t>(nb) * kEmbd * 4,
                            hipMemcpyDeviceToDevice, ds),
-            "dspark tap3");
+            "spec tap3");
     }
     const int V = static_cast<int>(cfg->n_vocab_text);
     if (head_fast) {
@@ -1868,7 +1868,11 @@ struct Engine::Impl {
 
   void DecodeN(Session* const* sess, const std::int32_t* tokens, std::vector<float>* const* outs, int n) {
     seq_verify = false;
-    const bool tap_single = (n == 1 && eng->dspark_ != nullptr && sess[0]->dspark_ready());
+    if (n == 1 && eng->dflash2_ != nullptr && sess[0]->dflash2 != nullptr && !sess[0]->dflash2_ready()) {
+      sess[0]->ReanchorDflash2(sess[0]->pos_);
+    }
+    const bool tap_single = (n == 1 && ((eng->dspark_ != nullptr && sess[0]->dspark_ready()) ||
+                                        (eng->dflash2_ != nullptr && sess[0]->dflash2_ready())));
     capture_taps = tap_single;
     nb = n;
     int maxpos = 0;
@@ -1899,7 +1903,11 @@ struct Engine::Impl {
     }
     if (tap_single) {
       const float* taps[4] = {d_taps[0], d_taps[1], d_taps[2], d_taps[3]};
-      eng->dspark_->UpdateContext(ds, *sess[0]->dspark, static_cast<int>(sess[0]->pos_), 1, taps, 1);
+      if (eng->dflash2_ != nullptr) {
+        eng->dflash2_->UpdateContext(ds, *sess[0]->dflash2, static_cast<int>(sess[0]->pos_), 1, taps);
+      } else {
+        eng->dspark_->UpdateContext(ds, *sess[0]->dspark, static_cast<int>(sess[0]->pos_), 1, taps, 1);
+      }
       sess[0]->dspark_synced_pos_ = sess[0]->pos_ + 1;
     }
     const std::size_t V = cfg->n_vocab_text;
@@ -1910,7 +1918,7 @@ struct Engine::Impl {
     Check(hipStreamSynchronize(ds), "decode sync");
     ProfFlush();
     for (int b = 0; b < n; ++b) {
-      if (n > 1 && sess[b]->dspark != nullptr) sess[b]->InvalidateDspark();
+      if (n > 1 && (sess[b]->dspark != nullptr || sess[b]->dflash2 != nullptr)) sess[b]->InvalidateDspark();
       sess[b]->pos_ += 1;
     }
     capture_taps = false;
@@ -1920,7 +1928,8 @@ struct Engine::Impl {
   void VerifySeqRun(Session& ss, std::span<const std::int32_t> tokens) {
     const int k = static_cast<int>(tokens.size());
     seq_verify = true;
-    capture_taps = (eng->dspark_ != nullptr && ss.dspark_ready());
+    capture_taps = (eng->dspark_ != nullptr && ss.dspark_ready()) ||
+                   (eng->dflash2_ != nullptr && ss.dflash2_ready());
     nb = k;
     const int pos0 = static_cast<int>(ss.pos_);
     const int maxpos = pos0 + k - 1;
@@ -1950,7 +1959,11 @@ struct Engine::Impl {
     }
     if (capture_taps) {
       const float* taps[4] = {d_taps[0], d_taps[1], d_taps[2], d_taps[3]};
-      eng->dspark_->UpdateContext(ds, *ss.dspark, pos0, k, taps, k);
+      if (eng->dflash2_ != nullptr) {
+        eng->dflash2_->UpdateContext(ds, *ss.dflash2, pos0, k, taps);
+      } else {
+        eng->dspark_->UpdateContext(ds, *ss.dspark, pos0, k, taps, k);
+      }
     }
   }
 
@@ -1958,10 +1971,18 @@ struct Engine::Impl {
     VerifySeqRun(ss, tokens);
     const int k = static_cast<int>(tokens.size());
     const std::size_t V = cfg->n_vocab_text;
-    all_logits.resize(static_cast<std::size_t>(k) * V);
-    Check(hipMemcpyAsync(all_logits.data(), logits_d, all_logits.size() * 4, hipMemcpyDeviceToHost, ds),
-          "verify logits copy");
-    Check(hipStreamSynchronize(ds), "verify sync");
+    const std::size_t total_f = static_cast<std::size_t>(k) * V;
+    all_logits.resize(total_f);
+    if (h_logits_pinned && static_cast<std::size_t>(h_logits_cap) >= total_f) {
+      Check(hipMemcpyAsync(h_logits_pinned, logits_d, total_f * sizeof(float), hipMemcpyDeviceToHost, ds),
+            "verify logits copy pinned");
+      Check(hipStreamSynchronize(ds), "verify sync");
+      std::memcpy(all_logits.data(), h_logits_pinned, total_f * sizeof(float));
+    } else {
+      Check(hipMemcpyAsync(all_logits.data(), logits_d, total_f * sizeof(float), hipMemcpyDeviceToHost, ds),
+            "verify logits copy");
+      Check(hipStreamSynchronize(ds), "verify sync");
+    }
     ProfFlush();
     capture_taps = false;
     seq_verify = false;
@@ -1972,7 +1993,8 @@ struct Engine::Impl {
     const int k = static_cast<int>(tokens.size());
     tree_verify = true;
     seq_verify = false;
-    capture_taps = (eng->dspark_ != nullptr && ss.dspark_ready());
+    capture_taps = (eng->dspark_ != nullptr && ss.dspark_ready()) ||
+                   (eng->dflash2_ != nullptr && ss.dflash2_ready());
     nb = k;
     const int pos0 = static_cast<int>(ss.pos_);
     fs::TreeVerifyMeta meta{};
@@ -2085,7 +2107,12 @@ struct Engine::Impl {
     kk::LogScale(s, tau, pos0, T, static_cast<float>(cfg->log_scale_floor), cfg->log_scale_alpha);
     nblocks = 0;
     if (fast_prefill && !fast_wmma_p) UploadDenseItems();
-    const bool ds_sync = (eng->dspark_ != nullptr && ss.dspark != nullptr &&
+    if (eng->dflash2_ != nullptr && ss.dflash2 != nullptr &&
+        ss.dspark_synced_pos_ != static_cast<std::size_t>(pos0)) {
+      ss.ReanchorDflash2(static_cast<std::size_t>(pos0));
+    }
+    const bool ds_sync = (((eng->dspark_ != nullptr && ss.dspark != nullptr) ||
+                           (eng->dflash2_ != nullptr && ss.dflash2 != nullptr)) &&
                           ss.dspark_synced_pos_ == static_cast<std::size_t>(pos0));
     if (ds_sync && p_taps_cap < T) {
       for (int i = 0; i < 4; ++i) {
@@ -2097,7 +2124,7 @@ struct Engine::Impl {
     }
     auto maybe_ptap = [&](int v_idx) {
       if (!ds_sync) return;
-      const auto& tv = eng->dspark_->target_visits();
+      const auto& tv = eng->dflash2_ ? eng->dflash2_->target_visits() : eng->dspark_->target_visits();
       for (int k = 0; k < 3; ++k) {
         if (tv[k] == v_idx) {
           Check(hipMemcpyAsync(p_taps[k], cur, static_cast<std::size_t>(T) * kEmbd * 4,
@@ -2185,7 +2212,11 @@ struct Engine::Impl {
     PMark("p_out_norm");
     if (ds_sync) {
       const float* ptaps[4] = {p_taps[0], p_taps[1], p_taps[2], hn};
-      eng->dspark_->UpdateContext(s, *ss.dspark, pos0, T, ptaps, U, prompt_end_pos, !sink);
+      if (eng->dflash2_ != nullptr) {
+        eng->dflash2_->UpdateContext(s, *ss.dflash2, pos0, T, ptaps, prompt_end_pos, !sink);
+      } else {
+        eng->dspark_->UpdateContext(s, *ss.dspark, pos0, T, ptaps, U, prompt_end_pos, !sink);
+      }
       ss.dspark_synced_pos_ = static_cast<std::size_t>(pos0 + T);
       PMark("p_dspark");
     }
@@ -2291,6 +2322,7 @@ std::size_t Engine::session_bytes() const {
   std::size_t b = 8 * kv_row * max_context_ + 40 * kv_row * ring +
                   48 * static_cast<std::size_t>(kConvChannels) * 3 * 4;
   if (dspark_) b += dspark_->session_bytes();
+  if (dflash2_) b += dflash2_->session_bytes();
   return b;
 }
 
@@ -2310,6 +2342,32 @@ bool Engine::AttachDspark(const std::string& gguf_path, std::string* error) {
   impl_->d_tree_conv_rec = static_cast<float*>(AllocDevice(kMaxVerify * 48 * static_cast<std::size_t>(kConvChannels) * 4, "tree conv rec"));
   impl_->scratch_allocs.push_back(impl_->d_tree_conv_rec);
   impl_->d_dspark_emb_raw = impl_->NewBuf(kEmbd);
+  return true;
+}
+
+bool Engine::AttachDflash2(const std::string& gguf_path, std::string* error) {
+  if (!impl_->head_fast) {
+    if (error) *error = "inkling2 dflash2: target lm_head must be Q8_0";
+    return false;
+  }
+  auto df = Dflash2Engine::Load(
+      gguf_path, impl_->D(weights_.token_embd), static_cast<int>(weights_.token_embd.type),
+      impl_->DF(weights_.token_embd_norm), weights_.config.rms_eps, impl_->D(weights_.output),
+      static_cast<int>(weights_.config.n_vocab_text), max_context_, ubatch_, error);
+  if (!df) return false;
+  dflash2_ = std::move(df);
+  if (!impl_->d_conv_snap) {
+    const std::size_t snap_floats =
+        kMaxVerify * 48 * static_cast<std::size_t>(kConvChannels) * 3;
+    impl_->d_conv_snap = static_cast<float*>(AllocDevice(snap_floats * 4, "conv snap"));
+    impl_->scratch_allocs.push_back(impl_->d_conv_snap);
+  }
+  if (!impl_->d_tree_conv_rec) {
+    impl_->d_tree_conv_rec = static_cast<float*>(
+        AllocDevice(kMaxVerify * 48 * static_cast<std::size_t>(kConvChannels) * 4, "tree conv rec"));
+    impl_->scratch_allocs.push_back(impl_->d_tree_conv_rec);
+  }
+  if (!impl_->d_dspark_emb_raw) impl_->d_dspark_emb_raw = impl_->NewBuf(kEmbd);
   return true;
 }
 
@@ -2339,6 +2397,10 @@ std::unique_ptr<Session> Engine::NewSession() {
     s->dspark = dspark_->NewSessionState();
     s->bytes_ += s->dspark->bytes;
   }
+  if (dflash2_) {
+    s->dflash2 = dflash2_->NewSessionState();
+    s->bytes_ += s->dflash2->bytes;
+  }
   gate.unlock();
   Reset(*s);
   return s;
@@ -2352,6 +2414,7 @@ void Engine::Reset(Session& s) {
   }
   s.pos_ = 0;
   s.dspark_synced_pos_ = 0;
+  if (s.dflash2 != nullptr) s.dflash2->valid_from_pos = 0;
   s.InvalidateArgmax();
   s.logits_.clear();
 }
@@ -2614,7 +2677,7 @@ void Engine::CommitVerified(Session& s, std::size_t pos0, std::size_t accepted,
   }
   s.pos_ = pos0 + accepted;
   s.InvalidateArgmax();
-  if (s.dspark != nullptr && s.dspark_synced_pos_ == pos0) {
+  if ((s.dspark != nullptr || s.dflash2 != nullptr) && s.dspark_synced_pos_ == pos0) {
     s.dspark_synced_pos_ = pos0 + accepted;
   }
   const std::size_t V = weights_.config.n_vocab_text;
@@ -2634,16 +2697,197 @@ void Engine::CommitVerifiedFromDevice(Session& s, std::size_t pos0, std::size_t 
   }
   const std::size_t V = weights_.config.n_vocab_text;
   s.logits_.resize(V);
-  Check(hipMemcpyAsync(s.logits_.data(), impl_->logits_d + (accepted - 1) * V, V * sizeof(float),
-                       hipMemcpyDeviceToHost, impl_->ds),
-        "commit winning logits");
-  Check(hipStreamSynchronize(impl_->ds), "commit verified sync");
+  if (impl_->h_logits_pinned && static_cast<std::size_t>(impl_->h_logits_cap) >= V) {
+    Check(hipMemcpyAsync(impl_->h_logits_pinned, impl_->logits_d + (accepted - 1) * V, V * sizeof(float),
+                         hipMemcpyDeviceToHost, impl_->ds),
+          "commit winning logits pinned");
+    Check(hipStreamSynchronize(impl_->ds), "commit verified sync");
+    std::memcpy(s.logits_.data(), impl_->h_logits_pinned, V * sizeof(float));
+  } else {
+    Check(hipMemcpyAsync(s.logits_.data(), impl_->logits_d + (accepted - 1) * V, V * sizeof(float),
+                         hipMemcpyDeviceToHost, impl_->ds),
+          "commit winning logits");
+    Check(hipStreamSynchronize(impl_->ds), "commit verified sync");
+  }
   s.pos_ = pos0 + accepted;
   s.last_argmax_ = last_argmax_tok;
   s.last_argmax_pos_ = s.pos_;
-  if (s.dspark != nullptr && s.dspark_synced_pos_ == pos0) {
+  if ((s.dspark != nullptr || s.dflash2 != nullptr) && s.dspark_synced_pos_ == pos0) {
     s.dspark_synced_pos_ = pos0 + accepted;
   }
+}
+
+void Engine::DraftDflash2Greedy(Session& s, std::int32_t anchor_tok, int n_draft,
+                                std::vector<std::int32_t>& out_ids) {
+  const std::lock_guard lock(mutex_);
+  if (!dflash2_ || !s.dflash2_ready() || s.pos_ < 1)
+    throw std::runtime_error("inkling2: DraftDflash2Greedy called when DFlash2 state is not ready");
+  if (n_draft <= 0 || n_draft > Dflash2Engine::k_max_draft)
+    throw std::invalid_argument("dflash2 DraftDflash2Greedy invalid n_draft");
+  out_ids.resize(static_cast<std::size_t>(n_draft));
+
+  auto run_body = [&]() {
+    kk::EmbedRows(impl_->ds, static_cast<int>(weights_.token_embd.type),
+                  impl_->D(weights_.token_embd), kEmbd, dflash2_->tok_dev_ptr(), 1,
+                  impl_->d_dspark_emb_raw, kEmbd);
+    kk::RmsNorm(impl_->ds, impl_->d_dspark_emb_raw, kEmbd, impl_->DF(weights_.token_embd_norm),
+                dflash2_->cur_slot0_ptr(), kEmbd, kEmbd, 1, weights_.config.rms_eps);
+    dflash2_->DraftBody(impl_->ds, n_draft, false);
+  };
+
+  dflash2_->PrepareDraftCall(impl_->ds, *s.dflash2, anchor_tok, static_cast<int>(s.pos_), n_draft);
+  const bool use_dg = impl_->use_graph && impl_->dspark_graph &&
+                      (std::getenv("INKLING2_DFLASH2_NOGRAPH") == nullptr);
+  const int graph_key = 200 + n_draft;
+  if (use_dg) {
+    auto it = impl_->draft_graphs.find(graph_key);
+    if (it == impl_->draft_graphs.end() && impl_->failed_draft_graphs.count(graph_key) == 0) {
+      const std::unique_lock<std::shared_mutex> gate(CaptureGate());
+      if (hipStreamBeginCapture(impl_->ds, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+        bool ok = true;
+        try {
+          run_body();
+        } catch (...) {
+          ok = false;
+        }
+        hipGraph_t g = nullptr;
+        if (hipStreamEndCapture(impl_->ds, &g) != hipSuccess || g == nullptr) ok = false;
+        hipGraphExec_t ex = nullptr;
+        if (ok && hipGraphInstantiateWithFlags(&ex, g, 0) != hipSuccess) ok = false;
+        if (g) (void)hipGraphDestroy(g);
+        (void)hipGetLastError();
+        if (ok) {
+          it = impl_->draft_graphs.emplace(graph_key, ex).first;
+        } else {
+          impl_->failed_draft_graphs.insert(graph_key);
+          std::fprintf(stderr, "inkling2: dflash2 draft graph capture failed for n_draft=%d\n", n_draft);
+        }
+      } else {
+        (void)hipGetLastError();
+        impl_->failed_draft_graphs.insert(graph_key);
+      }
+    }
+    if (it != impl_->draft_graphs.end()) {
+      Check(hipGraphLaunch(it->second, impl_->ds), "dflash2 draft graph launch");
+    } else {
+      run_body();
+    }
+  } else {
+    run_body();
+  }
+  Check(hipMemcpyAsync(out_ids.data(), dflash2_->tok_dev_ptr() + 1,
+                       static_cast<std::size_t>(n_draft) * sizeof(std::int32_t),
+                       hipMemcpyDeviceToHost, impl_->ds),
+        "dflash2 out copy");
+  Check(hipStreamSynchronize(impl_->ds), "dflash2 sync");
+}
+
+void Engine::DraftDflash2Sampled(Session& s, std::int32_t anchor_tok, int n_draft,
+                                 float temperature, std::span<const float> sample_uniforms,
+                                 std::vector<dflash2_proposal>& out_proposals) {
+  const std::lock_guard lock(mutex_);
+  if (!dflash2_ || !s.dflash2_ready() || s.pos_ < 1)
+    throw std::runtime_error("inkling2: DraftDflash2Sampled called when DFlash2 state is not ready");
+  if (n_draft <= 0 || n_draft > Dflash2Engine::k_max_draft)
+    throw std::invalid_argument("dflash2 DraftDflash2Sampled invalid n_draft");
+  auto run_body = [&]() {
+    kk::EmbedRows(impl_->ds, static_cast<int>(weights_.token_embd.type),
+                  impl_->D(weights_.token_embd), kEmbd, dflash2_->tok_dev_ptr(), 1,
+                  impl_->d_dspark_emb_raw, kEmbd);
+    kk::RmsNorm(impl_->ds, impl_->d_dspark_emb_raw, kEmbd, impl_->DF(weights_.token_embd_norm),
+                dflash2_->cur_slot0_ptr(), kEmbd, kEmbd, 1, weights_.config.rms_eps);
+    dflash2_->DraftBody(impl_->ds, n_draft, true);
+  };
+  dflash2_->PrepareDraftCall(impl_->ds, *s.dflash2, anchor_tok, static_cast<int>(s.pos_),
+                             n_draft, temperature, sample_uniforms);
+  const bool use_dg = impl_->use_graph && impl_->dspark_graph &&
+                      (std::getenv("INKLING2_DFLASH2_NOGRAPH") == nullptr);
+  const int graph_key = 400 + n_draft;
+  if (use_dg) {
+    auto it = impl_->draft_graphs.find(graph_key);
+    if (it == impl_->draft_graphs.end() && impl_->failed_draft_graphs.count(graph_key) == 0) {
+      const std::unique_lock<std::shared_mutex> gate(CaptureGate());
+      if (hipStreamBeginCapture(impl_->ds, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+        bool ok = true;
+        try { run_body(); } catch (...) { ok = false; }
+        hipGraph_t g = nullptr;
+        if (hipStreamEndCapture(impl_->ds, &g) != hipSuccess || g == nullptr) ok = false;
+        hipGraphExec_t ex = nullptr;
+        if (ok && hipGraphInstantiateWithFlags(&ex, g, 0) != hipSuccess) ok = false;
+        if (g) (void)hipGraphDestroy(g);
+        (void)hipGetLastError();
+        if (ok) it = impl_->draft_graphs.emplace(graph_key, ex).first;
+        else impl_->failed_draft_graphs.insert(graph_key);
+      } else {
+        (void)hipGetLastError();
+        impl_->failed_draft_graphs.insert(graph_key);
+      }
+    }
+    if (it != impl_->draft_graphs.end()) {
+      Check(hipGraphLaunch(it->second, impl_->ds), "dflash2 sampled graph launch");
+    } else {
+      run_body();
+    }
+  } else {
+    run_body();
+  }
+  dflash2_->CopySampledProposals(impl_->ds, n_draft, out_proposals);
+}
+
+void Engine::DraftDflash2Tree(Session& s, std::int32_t anchor_tok, int beam_steps,
+                              std::vector<dflash2::dflash2_beam_node>& out_pool) {
+  const std::lock_guard lock(mutex_);
+  if (!dflash2_ || !s.dflash2_ready() || s.pos_ < 1)
+    throw std::runtime_error("inkling2: DraftDflash2Tree called when DFlash2 state is not ready");
+  if (beam_steps <= 0 || beam_steps > Dflash2Engine::k_max_draft)
+    throw std::invalid_argument("dflash2 DraftDflash2Tree invalid beam_steps");
+  const int n_nodes = 1 + beam_steps * Dflash2Engine::k_beam_w;
+  out_pool.resize(static_cast<std::size_t>(n_nodes));
+  auto run_body = [&]() {
+    kk::EmbedRows(impl_->ds, static_cast<int>(weights_.token_embd.type),
+                  impl_->D(weights_.token_embd), kEmbd, dflash2_->tok_dev_ptr(), 1,
+                  impl_->d_dspark_emb_raw, kEmbd);
+    kk::RmsNorm(impl_->ds, impl_->d_dspark_emb_raw, kEmbd, impl_->DF(weights_.token_embd_norm),
+                dflash2_->cur_slot0_ptr(), kEmbd, kEmbd, 1, weights_.config.rms_eps);
+    dflash2_->DraftTreeBody(impl_->ds, beam_steps);
+  };
+  dflash2_->PrepareDraftCall(impl_->ds, *s.dflash2, anchor_tok, static_cast<int>(s.pos_), beam_steps);
+  const bool use_dg = impl_->use_graph && impl_->dspark_graph &&
+                      (std::getenv("INKLING2_DFLASH2_NOGRAPH") == nullptr);
+  const int graph_key = 300 + beam_steps;
+  if (use_dg) {
+    auto it = impl_->draft_graphs.find(graph_key);
+    if (it == impl_->draft_graphs.end() && impl_->failed_draft_graphs.count(graph_key) == 0) {
+      const std::unique_lock<std::shared_mutex> gate(CaptureGate());
+      if (hipStreamBeginCapture(impl_->ds, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+        bool ok = true;
+        try { run_body(); } catch (...) { ok = false; }
+        hipGraph_t g = nullptr;
+        if (hipStreamEndCapture(impl_->ds, &g) != hipSuccess || g == nullptr) ok = false;
+        hipGraphExec_t ex = nullptr;
+        if (ok && hipGraphInstantiateWithFlags(&ex, g, 0) != hipSuccess) ok = false;
+        if (g) (void)hipGraphDestroy(g);
+        (void)hipGetLastError();
+        if (ok) it = impl_->draft_graphs.emplace(graph_key, ex).first;
+        else impl_->failed_draft_graphs.insert(graph_key);
+      } else {
+        (void)hipGetLastError();
+        impl_->failed_draft_graphs.insert(graph_key);
+      }
+    }
+    if (it != impl_->draft_graphs.end()) {
+      Check(hipGraphLaunch(it->second, impl_->ds), "dflash2 tree graph launch");
+    } else {
+      run_body();
+    }
+  } else {
+    run_body();
+  }
+  Check(hipMemcpyAsync(out_pool.data(), dflash2_->beam_pool_dev_ptr(),
+                       static_cast<std::size_t>(n_nodes) * sizeof(dflash2::dflash2_beam_node),
+                       hipMemcpyDeviceToHost, impl_->ds),
+        "dflash2 tree out copy");
+  Check(hipStreamSynchronize(impl_->ds), "dflash2 tree sync");
 }
 
 void Engine::VerifyTreeGreedy(Session& s, std::span<const std::int32_t> tokens,
@@ -2680,22 +2924,36 @@ void Engine::CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::spa
   wa.n_acc = static_cast<int>(accepted);
   wa.pos0 = static_cast<int>(pos0);
   for (std::size_t i = 0; i < accepted; ++i) wa.win_nodes[i] = win_nodes[i];
-  const bool update_ds = (dspark_ != nullptr && s.dspark != nullptr && s.dspark_synced_pos_ == pos0);
+  const bool update_ds = (((dspark_ != nullptr && s.dspark != nullptr) ||
+                           (dflash2_ != nullptr && s.dflash2 != nullptr)) &&
+                          s.dspark_synced_pos_ == pos0);
   float* const dst_taps[4] = {impl_->d_win_taps[0], impl_->d_win_taps[1], impl_->d_win_taps[2], impl_->d_win_taps[3]};
   const float* const src_taps[4] = {impl_->d_taps[0], impl_->d_taps[1], impl_->d_taps[2], impl_->d_taps[3]};
   fs::CommitTreeWin(impl_->ds, static_cast<const fs::SlotEntry*>(s.tbl_), impl_->d_tree_conv_rec, wa,
                     update_ds ? dst_taps : nullptr, update_ds ? src_taps : nullptr);
   if (update_ds) {
-    dspark_->UpdateContext(impl_->ds, *s.dspark, static_cast<int>(pos0), wa.n_acc, dst_taps, wa.n_acc);
+    if (dflash2_ != nullptr) {
+      dflash2_->UpdateContext(impl_->ds, *s.dflash2, static_cast<int>(pos0), wa.n_acc, dst_taps);
+    } else {
+      dspark_->UpdateContext(impl_->ds, *s.dspark, static_cast<int>(pos0), wa.n_acc, dst_taps, wa.n_acc);
+    }
     s.dspark_synced_pos_ = pos0 + accepted;
   }
   const int win_last = win_nodes.back();
   const std::size_t V = weights_.config.n_vocab_text;
   s.logits_.resize(V);
-  Check(hipMemcpyAsync(s.logits_.data(), impl_->logits_d + static_cast<std::size_t>(win_last) * V,
-                       V * sizeof(float), hipMemcpyDeviceToHost, impl_->ds),
-        "commit winning tree logits");
-  Check(hipStreamSynchronize(impl_->ds), "commit tree sync");
+  if (impl_->h_logits_pinned && static_cast<std::size_t>(impl_->h_logits_cap) >= V) {
+    Check(hipMemcpyAsync(impl_->h_logits_pinned, impl_->logits_d + static_cast<std::size_t>(win_last) * V,
+                         V * sizeof(float), hipMemcpyDeviceToHost, impl_->ds),
+          "commit winning tree logits pinned");
+    Check(hipStreamSynchronize(impl_->ds), "commit tree sync");
+    std::memcpy(s.logits_.data(), impl_->h_logits_pinned, V * sizeof(float));
+  } else {
+    Check(hipMemcpyAsync(s.logits_.data(), impl_->logits_d + static_cast<std::size_t>(win_last) * V,
+                         V * sizeof(float), hipMemcpyDeviceToHost, impl_->ds),
+          "commit winning tree logits");
+    Check(hipStreamSynchronize(impl_->ds), "commit tree sync");
+  }
   s.pos_ = pos0 + accepted;
   s.last_argmax_ = last_argmax_tok;
   s.last_argmax_pos_ = s.pos_;

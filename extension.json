@@ -23,7 +23,8 @@
       "target": "gufo_inkling2_hip",
       "entry": "inkling2_provider_register",
       "speculative": [
-        "dspark"
+        "dspark",
+        "dflash2"
       ],
       "serving": {
         "draft_options": {

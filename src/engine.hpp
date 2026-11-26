@@ -21,6 +21,7 @@
 
 #include "src/config.hpp"
 #include "src/dspark.hpp"
+#include "src/dflash2.hpp"
 #include "src/weights.hpp"
 
 namespace gufo::models::inkling2 {
@@ -79,6 +80,14 @@ public:
   [[nodiscard]] const std::vector<float>& logits() const { return logits_; }
   [[nodiscard]] std::size_t allocated_bytes() const { return bytes_; }
   [[nodiscard]] bool dspark_ready() const { return dspark != nullptr && dspark_synced_pos_ == pos_; }
+  [[nodiscard]] bool dflash2_ready() const { return dflash2 != nullptr && dspark_synced_pos_ == pos_; }
+  [[nodiscard]] bool speculative_ready() const { return (dspark != nullptr || dflash2 != nullptr) && dspark_synced_pos_ == pos_; }
+  void ReanchorDflash2(std::size_t pos) {
+    if (dflash2 != nullptr) {
+      dflash2->valid_from_pos = static_cast<int>(pos);
+      dspark_synced_pos_ = pos;
+    }
+  }
   [[nodiscard]] std::size_t dspark_synced_pos() const { return dspark_synced_pos_; }
   [[nodiscard]] std::int32_t last_argmax() const { return last_argmax_; }
   [[nodiscard]] std::size_t last_argmax_pos() const { return last_argmax_pos_; }
@@ -104,6 +113,7 @@ private:
   std::size_t bytes_ = 0;
   std::vector<float> logits_;
   std::unique_ptr<DsparkSessionState> dspark;
+  std::unique_ptr<dflash2_session_state> dflash2;
   struct Slot {
     void* k = nullptr;  // f16 [rows][1024]
     void* v = nullptr;
@@ -132,8 +142,12 @@ public:
   [[nodiscard]] std::uint32_t ring_rows() const { return 1024 + ubatch_; }
 
   [[nodiscard]] bool AttachDspark(const std::string& gguf_path, std::string* error);
+  [[nodiscard]] bool AttachDflash2(const std::string& gguf_path, std::string* error);
   [[nodiscard]] bool has_dspark() const { return dspark_ != nullptr; }
+  [[nodiscard]] bool has_dflash2() const { return dflash2_ != nullptr; }
+  [[nodiscard]] bool has_speculative() const { return dspark_ != nullptr || dflash2_ != nullptr; }
   [[nodiscard]] const DsparkEngine* dspark() const { return dspark_.get(); }
+  [[nodiscard]] const Dflash2Engine* dflash2() const { return dflash2_.get(); }
 
   [[nodiscard]] std::unique_ptr<Session> NewSession();
   void Reset(Session& s);
@@ -167,6 +181,13 @@ public:
   /// Generate `n_draft` (1..7) greedy draft tokens anchored on `anchor_tok` at `s.position() + 1`.
   void DraftTokens(Session& s, std::int32_t anchor_tok, int n_draft,
                    std::vector<std::int32_t>& out_ids);
+  void DraftDflash2Greedy(Session& s, std::int32_t anchor_tok, int n_draft,
+                          std::vector<std::int32_t>& out_ids);
+  void DraftDflash2Sampled(Session& s, std::int32_t anchor_tok, int n_draft, float temperature,
+                           std::span<const float> sample_uniforms,
+                           std::vector<dflash2_proposal>& out_proposals);
+  void DraftDflash2Tree(Session& s, std::int32_t anchor_tok, int beam_steps,
+                        std::vector<dflash2::dflash2_beam_node>& out_pool);
 
   /// Generate a W=4 beam tree (`1 + beam_steps * 4` BeamNodes, node 0 = anchor) in `out_pool`.
   void DraftTree(Session& s, std::int32_t anchor_tok, int beam_steps,
@@ -213,6 +234,7 @@ private:
   Inkling2Weights weights_;
   std::shared_ptr<const core::GgufReader> reader_;
   std::unique_ptr<DsparkEngine> dspark_;
+  std::unique_ptr<Dflash2Engine> dflash2_;
   std::size_t weight_bytes_ = 0;
   std::uint32_t max_context_ = 0;
   std::uint32_t ubatch_ = 2048;  // INKLING2_UBATCH overrides (256..4096, multiple of 16)
