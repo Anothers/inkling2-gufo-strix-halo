@@ -1868,12 +1868,22 @@ struct Engine::Impl {
 
   void DecodeN(Session* const* sess, const std::int32_t* tokens, std::vector<float>* const* outs, int n) {
     seq_verify = false;
-    if (n == 1 && eng->dflash2_ != nullptr && sess[0]->dflash2 != nullptr && !sess[0]->dflash2_ready()) {
-      sess[0]->ReanchorDflash2(sess[0]->pos_);
+    if (eng->dflash2_ != nullptr) {
+      for (int b = 0; b < n; ++b) {
+        if (sess[b]->dflash2 != nullptr && !sess[b]->dflash2_ready()) {
+          sess[b]->ReanchorDflash2(sess[b]->pos_);
+        }
+      }
     }
-    const bool tap_single = (n == 1 && ((eng->dspark_ != nullptr && sess[0]->dspark_ready()) ||
-                                        (eng->dflash2_ != nullptr && sess[0]->dflash2_ready())));
-    capture_taps = tap_single;
+    bool any_tap = false;
+    for (int b = 0; b < n; ++b) {
+      if ((eng->dspark_ != nullptr && sess[b]->dspark_ready()) ||
+          (eng->dflash2_ != nullptr && sess[b]->dflash2_ready())) {
+        any_tap = true;
+        break;
+      }
+    }
+    capture_taps = any_tap;
     nb = n;
     int maxpos = 0;
     std::int32_t step[2 * kMaxB] = {};
@@ -1901,14 +1911,18 @@ struct Engine::Impl {
     } else {
       BuildDecode(ctx);
     }
-    if (tap_single) {
-      const float* taps[4] = {d_taps[0], d_taps[1], d_taps[2], d_taps[3]};
-      if (eng->dflash2_ != nullptr) {
-        eng->dflash2_->UpdateContext(ds, *sess[0]->dflash2, static_cast<int>(sess[0]->pos_), 1, taps);
-      } else {
-        eng->dspark_->UpdateContext(ds, *sess[0]->dspark, static_cast<int>(sess[0]->pos_), 1, taps, 1);
+    if (any_tap) {
+      for (int b = 0; b < n; ++b) {
+        const std::size_t off = static_cast<std::size_t>(b) * kEmbd;
+        const float* taps[4] = {d_taps[0] + off, d_taps[1] + off, d_taps[2] + off, d_taps[3] + off};
+        if (eng->dflash2_ != nullptr && sess[b]->dflash2_ready()) {
+          eng->dflash2_->UpdateContext(ds, *sess[b]->dflash2, static_cast<int>(sess[b]->pos_), 1, taps);
+          sess[b]->dspark_synced_pos_ = sess[b]->pos_ + 1;
+        } else if (eng->dspark_ != nullptr && sess[b]->dspark_ready()) {
+          eng->dspark_->UpdateContext(ds, *sess[b]->dspark, static_cast<int>(sess[b]->pos_), 1, taps, 1);
+          sess[b]->dspark_synced_pos_ = sess[b]->pos_ + 1;
+        }
       }
-      sess[0]->dspark_synced_pos_ = sess[0]->pos_ + 1;
     }
     const std::size_t V = cfg->n_vocab_text;
     for (int b = 0; b < n; ++b) {
@@ -1918,7 +1932,6 @@ struct Engine::Impl {
     Check(hipStreamSynchronize(ds), "decode sync");
     ProfFlush();
     for (int b = 0; b < n; ++b) {
-      if (n > 1 && (sess[b]->dspark != nullptr || sess[b]->dflash2 != nullptr)) sess[b]->InvalidateDspark();
       sess[b]->pos_ += 1;
     }
     capture_taps = false;
@@ -2004,6 +2017,8 @@ struct Engine::Impl {
     for (int m = 0; m < k; ++m) {
       const int par = parents[m];
       meta.depth[m] = (m == 0) ? 0 : (meta.depth[par] + 1);
+      meta.root_pos[m] = pos0;
+      meta.local_slot[m] = m;
       meta.pos[m] = pos0 + meta.depth[m];
       maxpos = std::max(maxpos, meta.pos[m]);
       step[m] = tokens[m];
@@ -2053,6 +2068,115 @@ struct Engine::Impl {
                          hipMemcpyDeviceToHost, ds),
           "tree verify argmax copy");
     Check(hipStreamSynchronize(ds), "tree verify greedy sync");
+    ProfFlush();
+    capture_taps = false;
+    tree_verify = false;
+    nb = 1;
+  }
+
+  void VerifyForestRun(std::span<const Engine::ForestSlice> slices, bool want_logits,
+                       std::vector<std::int32_t>& out_argmax_ids, std::vector<float>* out_logits) {
+    int total_m = 0;
+    bool any_tap = false;
+    for (const auto& sl : slices) {
+      total_m += static_cast<int>(sl.tokens.size());
+      Session& ss = *sl.session;
+      if (eng->dflash2_ != nullptr && ss.dflash2 != nullptr && !ss.dflash2_ready()) {
+        ss.ReanchorDflash2(ss.pos_);
+      }
+      if ((eng->dspark_ != nullptr && ss.dspark_ready()) ||
+          (eng->dflash2_ != nullptr && ss.dflash2_ready())) {
+        any_tap = true;
+      }
+    }
+    tree_verify = true;
+    seq_verify = false;
+    capture_taps = any_tap;
+    nb = total_m;
+
+    fs::TreeVerifyMeta meta{};
+    meta.pos0 = slices.empty() ? 0 : static_cast<int>(slices[0].session->pos_);
+    int maxpos = 0;
+    std::int32_t step[2 * kMaxB] = {};
+    int off_b = 0;
+    for (const auto& sl : slices) {
+      const int k_b = static_cast<int>(sl.tokens.size());
+      const int pos0_b = static_cast<int>(sl.session->pos_);
+      for (int l = 0; l < k_b; ++l) {
+        const int m = off_b + l;
+        const int par_l = sl.parents[l];
+        meta.root_pos[m] = pos0_b;
+        meta.local_slot[m] = l;
+        meta.depth[m] = (l == 0) ? 0 : (meta.depth[off_b + par_l] + 1);
+        meta.pos[m] = pos0_b + meta.depth[m];
+        maxpos = std::max(maxpos, meta.pos[m]);
+        step[m] = sl.tokens[l];
+        step[kMaxB + m] = meta.pos[m];
+        const int p1_l = (l == 0) ? -1 : par_l;
+        const int p2_l = (p1_l >= 0) ? ((p1_l == 0) ? -1 : sl.parents[p1_l]) : (p1_l - 1);
+        const int p3_l = (p2_l >= 0) ? ((p2_l == 0) ? -1 : sl.parents[p2_l]) : (p2_l - 1);
+        meta.anc3[m][0] = (p1_l >= 0) ? (off_b + p1_l) : p1_l;
+        meta.anc3[m][1] = (p2_l >= 0) ? (off_b + p2_l) : p2_l;
+        meta.anc3[m][2] = (p3_l >= 0) ? (off_b + p3_l) : p3_l;
+        int cur_l = l;
+        for (int dep = meta.depth[m]; dep >= 0; --dep) {
+          meta.anc_by_dep[m][dep] = cur_l;
+          if (dep > 0) cur_l = sl.parents[cur_l];
+        }
+      }
+      off_b += k_b;
+    }
+
+    const int ctx = BucketCtx(maxpos);
+    Check(hipStreamSynchronize(s), "pre-forest-verify sync");
+    Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds), "forest step");
+    Check(hipMemcpyAsync(d_tree_meta, &meta, sizeof meta, hipMemcpyHostToDevice, ds), "forest meta");
+    off_b = 0;
+    for (const auto& sl : slices) {
+      const int k_b = static_cast<int>(sl.tokens.size());
+      for (int l = 0; l < k_b; ++l) {
+        Check(hipMemcpyAsync(d_tbl + (off_b + l) * 48, sl.session->tbl_, 48 * sizeof(fs::SlotEntry),
+                             hipMemcpyDeviceToDevice, ds),
+              "forest slot table");
+      }
+      off_b += k_b;
+    }
+
+    const bool use_vgraph = use_graph && (std::getenv("INKLING2_DSPARK_NOGRAPH") == nullptr);
+    if (use_vgraph) {
+      const int key = -(ctx * 64 + (capture_taps ? 32 : 0) + total_m + 1);
+      auto it = verify_graphs.find(key);
+      if (it == verify_graphs.end() && failed_verify_graphs.count(key) == 0) it = CaptureVerifyGraph(ctx, key);
+      if (it != verify_graphs.end()) {
+        Check(hipGraphLaunch(it->second, ds), "forest verify graph launch");
+      } else {
+        BuildDecode(ctx);
+      }
+    } else {
+      BuildDecode(ctx);
+    }
+
+    const int V = static_cast<int>(cfg->n_vocab_text);
+    fs::ArgmaxRows(ds, logits_d, total_m, V, d_argmax_v, d_argmax_i, d_argmax_out);
+    out_argmax_ids.resize(static_cast<std::size_t>(total_m));
+    Check(hipMemcpyAsync(out_argmax_ids.data(), d_argmax_out, static_cast<std::size_t>(total_m) * sizeof(int),
+                         hipMemcpyDeviceToHost, ds),
+          "forest argmax copy");
+
+    const std::size_t total_f = static_cast<std::size_t>(total_m) * static_cast<std::size_t>(V);
+    const bool use_pinned_logits =
+        want_logits && out_logits != nullptr && h_logits_pinned != nullptr &&
+        static_cast<std::size_t>(h_logits_cap) >= total_f;
+    if (want_logits && out_logits != nullptr) {
+      out_logits->resize(total_f);
+      float* dst = use_pinned_logits ? h_logits_pinned : out_logits->data();
+      Check(hipMemcpyAsync(dst, logits_d, total_f * sizeof(float), hipMemcpyDeviceToHost, ds),
+            "forest logits copy");
+    }
+    Check(hipStreamSynchronize(ds), "forest verify sync");
+    if (use_pinned_logits) {
+      std::memcpy(out_logits->data(), h_logits_pinned, total_f * sizeof(float));
+    }
     ProfFlush();
     capture_taps = false;
     tree_verify = false;
@@ -2907,9 +3031,9 @@ void Engine::VerifyTreeGreedy(Session& s, std::span<const std::int32_t> tokens,
     dep[i] = dep[parents[i]] + 1;
     max_dep = std::max(max_dep, dep[i]);
   }
-  if (s.pos_ + static_cast<std::size_t>(max_dep) + 1 > max_context_)
+  if (s.pos_ + tokens.size() > max_context_)
     throw std::runtime_error("inkling2: context exhausted");
-  if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + static_cast<std::size_t>(max_dep) + 1);
+  if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + tokens.size());
   s.InvalidateArgmax();
   impl_->VerifyTreeGreedy(s, tokens, parents, out_argmax_ids);
 }
@@ -2923,6 +3047,7 @@ void Engine::CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::spa
   fs::WinCommitArgs wa{};
   wa.n_acc = static_cast<int>(accepted);
   wa.pos0 = static_cast<int>(pos0);
+  wa.slot_base = 0;
   for (std::size_t i = 0; i < accepted; ++i) wa.win_nodes[i] = win_nodes[i];
   const bool update_ds = (((dspark_ != nullptr && s.dspark != nullptr) ||
                            (dflash2_ != nullptr && s.dflash2 != nullptr)) &&
@@ -2957,6 +3082,119 @@ void Engine::CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::spa
   s.pos_ = pos0 + accepted;
   s.last_argmax_ = last_argmax_tok;
   s.last_argmax_pos_ = s.pos_;
+}
+
+void Engine::VerifyForest(std::span<const ForestSlice> slices, bool want_logits,
+                          std::vector<std::int32_t>& out_argmax_ids,
+                          std::vector<float>* out_logits) {
+  const std::lock_guard lock(mutex_);
+  if (slices.empty() || slices.size() > kMaxDecodeBatch)
+    throw std::runtime_error("inkling2: bad forest slice count");
+  std::size_t total_m = 0;
+  for (std::size_t b = 0; b < slices.size(); ++b) {
+    const auto& sl = slices[b];
+    if (sl.session == nullptr || sl.tokens.empty() || sl.parents.size() != sl.tokens.size())
+      throw std::runtime_error("inkling2: invalid forest slice");
+    for (std::size_t p = 0; p < b; ++p)
+      if (slices[p].session == sl.session)
+        throw std::runtime_error("inkling2: duplicate session in VerifyForest");
+    for (std::size_t l = 0; l < sl.tokens.size(); ++l) {
+      if (sl.tokens[l] < 0 || static_cast<std::uint32_t>(sl.tokens[l]) >= weights_.config.n_vocab_text)
+        throw std::runtime_error("inkling2: forest token id out of range");
+      if ((l == 0 && sl.parents[l] != -1) ||
+          (l > 0 && (sl.parents[l] < 0 || sl.parents[l] >= static_cast<int>(l))))
+        throw std::runtime_error("inkling2: invalid forest tree parent");
+    }
+    if (sl.session->pos_ + sl.tokens.size() > max_context_)
+      throw std::runtime_error("inkling2: context exhausted in VerifyForest");
+    total_m += sl.tokens.size();
+  }
+  if (total_m == 0 || total_m > kMaxVerify)
+    throw std::runtime_error("inkling2: forest total nodes exceed kMaxVerify");
+  for (const auto& sl : slices) {
+    if (sl.session->hooks_ != nullptr)
+      sl.session->hooks_->BeforeWrite(sl.session->pos_, sl.session->pos_ + sl.tokens.size());
+    sl.session->InvalidateArgmax();
+  }
+  impl_->VerifyForestRun(slices, want_logits, out_argmax_ids, out_logits);
+}
+
+void Engine::CommitForest(std::span<const ForestCommit> commits) {
+  const std::lock_guard lock(mutex_);
+  if (commits.empty() || commits.size() > kMaxDecodeBatch)
+    throw std::runtime_error("inkling2: bad CommitForest count");
+  const std::size_t V = weights_.config.n_vocab_text;
+  float* const dst_taps[4] = {impl_->d_win_taps[0], impl_->d_win_taps[1], impl_->d_win_taps[2], impl_->d_win_taps[3]};
+  const float* const src_taps[4] = {impl_->d_taps[0], impl_->d_taps[1], impl_->d_taps[2], impl_->d_taps[3]};
+
+  std::size_t d2h_count = 0;
+  for (const auto& c : commits) {
+    if (c.session == nullptr || c.win_nodes.empty() || c.win_nodes.size() > kMaxVerify)
+      throw std::runtime_error("inkling2: invalid ForestCommit entry");
+    if (c.win_nodes[0] != c.slot_base)
+      throw std::runtime_error("inkling2: ForestCommit root mismatch");
+    if (c.host_logits == nullptr) ++d2h_count;
+  }
+  const bool use_pinned =
+      d2h_count > 0 && impl_->h_logits_pinned != nullptr &&
+      static_cast<std::size_t>(impl_->h_logits_cap) >= d2h_count * V;
+
+  std::size_t d2h_idx = 0;
+  std::vector<std::size_t> pinned_slot(commits.size(), ~std::size_t{0});
+  for (std::size_t b = 0; b < commits.size(); ++b) {
+    const auto& c = commits[b];
+    Session& s = *c.session;
+    const std::size_t accepted = c.win_nodes.size();
+    fs::WinCommitArgs wa{};
+    wa.n_acc = static_cast<int>(accepted);
+    wa.pos0 = static_cast<int>(c.pos0);
+    wa.slot_base = c.slot_base;
+    for (std::size_t i = 0; i < accepted; ++i) wa.win_nodes[i] = c.win_nodes[i];
+    const bool update_ds = (((dspark_ != nullptr && s.dspark != nullptr) ||
+                             (dflash2_ != nullptr && s.dflash2 != nullptr)) &&
+                            s.dspark_synced_pos_ == c.pos0);
+    fs::CommitTreeWin(impl_->ds, static_cast<const fs::SlotEntry*>(s.tbl_), impl_->d_tree_conv_rec, wa,
+                      update_ds ? dst_taps : nullptr, update_ds ? src_taps : nullptr);
+    if (update_ds) {
+      if (dflash2_ != nullptr) {
+        dflash2_->UpdateContext(impl_->ds, *s.dflash2, static_cast<int>(c.pos0), wa.n_acc, dst_taps);
+      } else {
+        dspark_->UpdateContext(impl_->ds, *s.dspark, static_cast<int>(c.pos0), wa.n_acc, dst_taps, wa.n_acc);
+      }
+      s.dspark_synced_pos_ = c.pos0 + accepted;
+    }
+    if (c.host_logits == nullptr) {
+      const int win_last = c.win_nodes.back();
+      s.logits_.resize(V);
+      float* dst = nullptr;
+      if (use_pinned) {
+        dst = impl_->h_logits_pinned + d2h_idx * V;
+        pinned_slot[b] = d2h_idx;
+      } else {
+        dst = s.logits_.data();
+      }
+      ++d2h_idx;
+      Check(hipMemcpyAsync(dst, impl_->logits_d + static_cast<std::size_t>(win_last) * V,
+                           V * sizeof(float), hipMemcpyDeviceToHost, impl_->ds),
+            "commit forest logits");
+    }
+  }
+  Check(hipStreamSynchronize(impl_->ds), "commit forest sync");
+
+  for (std::size_t b = 0; b < commits.size(); ++b) {
+    const auto& c = commits[b];
+    Session& s = *c.session;
+    const std::size_t accepted = c.win_nodes.size();
+    s.logits_.resize(V);
+    if (c.host_logits != nullptr) {
+      std::memcpy(s.logits_.data(), c.host_logits, V * sizeof(float));
+    } else if (use_pinned) {
+      std::memcpy(s.logits_.data(), impl_->h_logits_pinned + pinned_slot[b] * V, V * sizeof(float));
+    }
+    s.pos_ = c.pos0 + accepted;
+    s.last_argmax_ = c.last_argmax_tok;
+    s.last_argmax_pos_ = s.pos_;
+  }
 }
 
 }  // namespace gufo::models::inkling2

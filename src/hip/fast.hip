@@ -1692,7 +1692,8 @@ __global__ void __launch_bounds__(256)
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int m = blockIdx.z;
   if (c >= 2304) return;
-  const float* st_ptr = a.slot->conv + (size_t)a.conv_off * 3 + (size_t)c * 3;
+  const SlotEntry* slot = a.slot + (size_t)m * 48;
+  const float* st_ptr = slot->conv + (size_t)a.conv_off * 3 + (size_t)c * 3;
   const float h0 = st_ptr[0], h1 = st_ptr[1], h2 = st_ptr[2];
   const float xc = src[(size_t)m * 2304 + c];
   auto get_lag = [&](int idx) -> float {
@@ -1729,7 +1730,7 @@ __global__ void __launch_bounds__(128)
   __shared__ float red[32];
   const int kvh = blockIdx.x, d = threadIdx.x, c = kvh * 128 + d;
   const int m = blockIdx.z;
-  const SlotEntry* slot = a.slot;
+  const SlotEntry* slot = a.slot + (size_t)m * 48;
   const float* sk = slot->conv + (size_t)a.conv_off_k * 3 + (size_t)c * 3;
   const float* sv = slot->conv + (size_t)a.conv_off_v * 3 + (size_t)c * 3;
   const float kh0 = sk[0], kh1 = sk[1], kh2 = sk[2];
@@ -1778,7 +1779,7 @@ __global__ void __launch_bounds__(128)
   const float vss = block_sum(vc * vc, red);
   const float kf = fminf(1.0f, a.qk_thr / (sqrtf(kss) + 1e-6f));
   const float vf = rsqrtf(vss * (1.0f / 128.0f) + a.eps);
-  const int cell = (meta->pos0 + m) % slot->cap;
+  const int cell = (meta->root_pos[m] + meta->local_slot[m]) % slot->cap;
   ((__half*)slot->k)[(size_t)cell * 1024 + c] = __float2half(kc * kf);
   ((__half*)slot->v)[(size_t)cell * 1024 + c] = __float2half(vc * vf);
 }
@@ -1793,7 +1794,7 @@ __global__ void __launch_bounds__(128)
   const int cap = sl.cap;
   __half rk[12], rv[12];
   for (int i = 0; i < w.n_acc; ++i) {
-    const int src_cell = (w.pos0 + w.win_nodes[i]) % cap;
+    const int src_cell = (w.pos0 + (w.win_nodes[i] - w.slot_base)) % cap;
     rk[i] = kc[(size_t)src_cell * 1024 + c];
     rv[i] = vc[(size_t)src_cell * 1024 + c];
   }
@@ -3253,7 +3254,7 @@ __global__ __launch_bounds__(NW * 32) void attn_decode_tree(AttnArgs a, const Tr
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   const int kvh = blockIdx.x, split = blockIdx.y, tk = blockIdx.z;
   const int p0 = meta->pos[tk];
-  const int root_pos = meta->pos0;
+  const int root_pos = meta->root_pos[tk];
   const int* anc_dep = meta->anc_by_dep[tk];
   const SlotEntry* slot = a.slot + tk * 48;
   const float* aq_ = a.q + (size_t)tk * a.ldp;

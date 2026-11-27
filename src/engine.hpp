@@ -222,6 +222,30 @@ public:
   void CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::span<const int> win_nodes,
                                     std::int32_t last_argmax_tok);
 
+  struct ForestSlice {
+    Session* session = nullptr;
+    std::span<const std::int32_t> tokens;  // local nodes 0..k_b-1 (node 0 = root at session->position())
+    std::span<const int> parents;          // local parent indices: parents[0] == -1, parents[l] in [0..l-1]
+  };
+  struct ForestCommit {
+    Session* session = nullptr;
+    std::size_t pos0 = 0;
+    int slot_base = 0;                     // global node offset of this session's root in the forest
+    std::span<const int> win_nodes;        // GLOBAL node indices [slot_base, ...], win_nodes[0] == slot_base
+    std::int32_t last_argmax_tok = -1;     // cached GPU argmax for next step (-1 if unavailable/sampled)
+    const float* host_logits = nullptr;    // if non-null, copy winning logits from host instead of D2H
+  };
+
+  /// Verify a multi-session forest (total nodes 1..kMaxVerify across 1..kMaxDecodeBatch distinct sessions)
+  /// in ONE single weight pass. Always populates `out_argmax_ids` (size = total_nodes).
+  /// When `want_logits` is true, also copies all `total_nodes * vocab_text` logits into `*out_logits`.
+  void VerifyForest(std::span<const ForestSlice> slices, bool want_logits,
+                    std::vector<std::int32_t>& out_argmax_ids,
+                    std::vector<float>* out_logits = nullptr);
+
+  /// Commit all sessions in a verified forest with a single GPU stream sync.
+  void CommitForest(std::span<const ForestCommit> commits);
+
   /// Optional per-visit hidden-state tap for bisecting against llama.cpp: called with the
   /// visit index (0..47), a label ("l_out" or "ffn_inp") and the first token's [2304] row.
   using Tap = std::function<void(int visit, const char* what, const std::vector<float>& row)>;

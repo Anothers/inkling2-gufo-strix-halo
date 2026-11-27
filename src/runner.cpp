@@ -79,6 +79,10 @@ public:
   /// a second time); the turn ends there instead. `answer_done` is set by Advance, per request.
   bool answer_only{false};
   bool answer_done{false};
+  std::optional<std::size_t> reasoning_budget_tokens;
+  std::size_t reasoning_tokens_used{0};
+  bool reasoning_budget_done{false};
+  bool reasoning_last_partial_utf8{false};
   std::vector<std::int32_t> history_tokens;
   double ewma_acc{1.65};
   double ewma_trials{3.0};
@@ -136,6 +140,7 @@ struct Inkling2PromptContext final : g::TextPromptContext {
   bool reasoning_off{false};
   bool call_required{false};
   bool answer_only{false};
+  std::optional<std::size_t> reasoning_budget_tokens;
   std::vector<std::vector<g::TextRunnerToken>> call_names;
   std::vector<std::unique_ptr<ImageEntry>> images;
 };
@@ -168,6 +173,20 @@ public:
     t_thinking_ = id(d::kThinking);
     t_end_message_ = id(d::kEndMessage);
     t_invoke_ = id(d::kInvokeJson);
+    const std::size_t vocab_n = tok_->VocabSize();
+    partial_utf8_.assign(vocab_n, false);
+    for (std::size_t tid = 0; tid < vocab_n; ++tid) {
+      const std::string_view text = tok_->TokenBytes(static_cast<::inkling2::text::TokenId>(tid));
+      bool complete = text.empty();
+      for (std::size_t i = 1; i <= std::min<std::size_t>(4, text.size()); ++i) {
+        const auto byte = static_cast<unsigned char>(text[text.size() - i]);
+        if ((byte & 0xC0U) != 0x80U) {
+          complete = i >= (byte >= 0xF0U ? 4U : byte >= 0xE0U ? 3U : byte >= 0xC0U ? 2U : 1U);
+          break;
+        }
+      }
+      partial_utf8_[tid] = !complete;
+    }
     if (const char* env_n = std::getenv("INKLING2_DSPARK_N")) {
       const int v = std::atoi(env_n);
       if (v >= 1 && v <= static_cast<int>(Engine::kMaxVerify - 1))
@@ -185,6 +204,8 @@ public:
       dflash2_rejection_ = (std::atoi(env_dr) != 0);
     if (const char* env_dft = std::getenv("INKLING2_DFLASH2_TREE"))
       dflash2_tree_ = (std::atoi(env_dft) != 0);
+    if (const char* env_dfbatch = std::getenv("INKLING2_DFLASH2_BATCH"))
+      dflash2_batch_ = (std::atoi(env_dfbatch) != 0);
     if (const char* env_dfm = std::getenv("INKLING2_DFLASH2_MAX_M"))
       dflash2_max_m_ = std::clamp(std::atoi(env_dfm), 2, static_cast<int>(Engine::kMaxVerify));
     if (const char* env_dfb = std::getenv("INKLING2_DFLASH2_BEAM_STEPS"))
@@ -258,6 +279,10 @@ public:
     d.capabilities.final_token_advance_required = false;
     d.capabilities.incremental_text_is_exact = true;  // the streamed pieces are the text (Piece())
     d.capabilities.multi_token_decode = engine_->has_speculative();
+    d.capabilities.batched_multi_token_decode =
+        engine_->has_dflash2() && engine_->batch_capable() && dflash2_batch_;
+    d.capabilities.batched_multi_token_decode_max_width =
+        d.capabilities.batched_multi_token_decode ? Engine::kMaxDecodeBatch : 0;
     d.capabilities.prefix_reuse = true;
     d.capabilities.in_pass_checkpoint = false;  // checkpoints are taken between prefill passes
     sampling::TextSamplingValues v;  // Unsloth/OpenAI defaults: temperature 1, no truncation
@@ -422,6 +447,7 @@ public:
     context->reasoning_off = ga::ReasoningOff(request);
     context->call_required = context->reasoning_off && ga::CallRequired(request);
     context->answer_only = context->reasoning_off && (request.tools.empty() || request.tool_choice == g::ChatRequest::ToolChoice::kNone);
+    if (!context->reasoning_off) context->reasoning_budget_tokens = request.reasoning.budget_tokens;
     if (context->call_required) {
       for (const auto& tool : request.tools) {
         std::vector<::inkling2::text::TokenId> ids;
@@ -485,6 +511,10 @@ public:
     st.call_required = c != nullptr && c->call_required;
     st.answer_only = c != nullptr && c->answer_only;
     st.answer_done = false;
+    st.reasoning_budget_tokens = c != nullptr ? c->reasoning_budget_tokens : std::nullopt;
+    st.reasoning_tokens_used = 0;
+    st.reasoning_budget_done = false;
+    st.reasoning_last_partial_utf8 = false;
     st.history_tokens.clear();
     st.ewma_acc = 1.65;
     st.ewma_trials = 3.0;
@@ -590,10 +620,31 @@ public:
     return {.consumed_tokens = consumed, .decode_ready = offset + consumed == prompt.size()};
   }
 
+  [[nodiscard]] bool ShouldForceEndThinking(const Inkling2State& st) const noexcept {
+    return st.reasoning_budget_tokens.has_value() && !st.reasoning_budget_done &&
+           st.block == Block::kThinking &&
+           st.reasoning_tokens_used >= *st.reasoning_budget_tokens &&
+           !st.reasoning_last_partial_utf8;
+  }
+  [[nodiscard]] std::optional<std::size_t> RemainingThinkingBudget(const Inkling2State& st) const noexcept {
+    if (!st.reasoning_budget_tokens.has_value() || st.reasoning_budget_done || st.block != Block::kThinking)
+      return std::nullopt;
+    return (*st.reasoning_budget_tokens > st.reasoning_tokens_used)
+               ? (*st.reasoning_budget_tokens - st.reasoning_tokens_used)
+               : 0;
+  }
+
   [[nodiscard]] g::TextDecodeSelection SelectFromLogits(
       const Inkling2State& st, std::span<const float> raw, bool stop_at_eos,
       sampling::SamplerState& sampler) const {
     if (raw.empty()) throw std::runtime_error("Inkling 2 Mini token selection has no logits");
+    if (ShouldForceEndThinking(st)) {
+      const g::TextRunnerToken token = t_end_message_;
+      return {.stop = false,
+              .token = token,
+              .piece = Piece(st.block, token),
+              .logprobs = sampling::CollectLogprobs(raw, token, sampler.config().logprobs)};
+    }
     // Reasoning off: the template's effort level 0 does not stop the model from opening a thinking
     // block, so the thinking token cannot follow a header. With a call required the block is the call:
     // after the header one declared function name (the tokens the template writes for it), then the
@@ -601,7 +652,7 @@ public:
     // grammar that can name the function only once could not (see docs/dev/M4-reasoning.md). Everything
     // else is the model's own choice.
     std::vector<float> masked;
-    if (st.reasoning_off && st.block == Block::kAfterHeader) {
+    if ((st.reasoning_off || st.reasoning_budget_done) && st.block == Block::kAfterHeader) {
       masked.assign(raw.begin(), raw.end());
       if (t_thinking_ < masked.size()) masked[t_thinking_] = -std::numeric_limits<float>::infinity();
     }
@@ -653,6 +704,19 @@ public:
     sampling::SamplerState tentative = sampler;
     g::TextDecodeSelection sel0;
     const auto ds0 = tentative.SaveDrawState();
+    if (ShouldForceEndThinking(st)) {
+      if (ds0.pending.has_value()) tentative.RestoreDrawState({ds0.rng, std::nullopt});
+      const g::TextRunnerToken tok = t_end_message_;
+      sel0 = {.stop = false,
+              .token = tok,
+              .piece = Piece(st.block, tok),
+              .logprobs = sampling::CollectLogprobs(st.session().logits(), tok, sampler.config().logprobs)};
+      Advance(state, sel0.token);
+      sampler.CopyDrawStateFrom(tentative);
+      g::TextDecodeStep single;
+      single.selections.push_back(std::move(sel0));
+      return single;
+    }
     if (ds0.pending.has_value() && !sampler.config().logprobs.has_value() &&
         st.block != Block::kAfterHeader && st.block != Block::kTool) {
       const auto tok = static_cast<g::TextRunnerToken>(*ds0.pending);
@@ -686,8 +750,11 @@ public:
       return single;
     }
 
-    const int max_d_cap = static_cast<int>(std::min<std::size_t>(
+    int max_d_cap = static_cast<int>(std::min<std::size_t>(
         {max_draft_tokens_, Engine::kMaxVerify - 1, max_tokens - 1, max_context_ - pos0 - 1}));
+    if (const auto rem_think = RemainingThinkingBudget(st)) {
+      max_d_cap = std::min<int>(max_d_cap, static_cast<int>(*rem_think > 0 ? *rem_think - 1 : 0));
+    }
     if (max_d_cap <= 0) {
       Advance(state, sel0.token);
       sampler.CopyDrawStateFrom(tentative);
@@ -723,7 +790,7 @@ public:
       std::size_t acc_d = 0;
       bool can_next = true;
       for (int j = 0; j < n_draft; ++j) {
-        if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+        if (st.answer_done || ShouldForceEndThinking(st) || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
         if (st.block == Block::kAfterHeader || st.block == Block::kTool) { can_next = false; break; }
         const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(j)]);
         if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
@@ -875,7 +942,7 @@ public:
         const double inv_temp = fast_unfiltered_softmax ? (1.0 / static_cast<double>(scfg.temperature)) : 1.0;
 
         for (int j = 0; j < eff_draft; ++j) {
-          if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+          if (st.answer_done || ShouldForceEndThinking(st) || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
           if (st.block == Block::kAfterHeader || st.block == Block::kTool) break;
           const std::span<const float> row(all_logits.data() + static_cast<std::size_t>(j) * V, V);
           const auto& prop = proposals[static_cast<std::size_t>(j)];
@@ -1175,7 +1242,7 @@ public:
           t_v1 = std::chrono::steady_clock::now();
           bool can_next = true;
           for (int j = 0; j < best_M - 1; ++j) {
-            if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+            if (st.answer_done || ShouldForceEndThinking(st) || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
             if (st.block == Block::kAfterHeader || st.block == Block::kTool) { can_next = false; break; }
             const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(j)]);
             if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
@@ -1212,7 +1279,7 @@ public:
           win_nodes.push_back(0);
           int cur = 0;
           bool can_next = true;
-          while (!st.answer_done && step.selections.size() < max_tokens &&
+          while (!st.answer_done && !ShouldForceEndThinking(st) && step.selections.size() < max_tokens &&
                  pos0 + accepted < max_context_ &&
                  st.block != Block::kAfterHeader && st.block != Block::kTool) {
             const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(cur)]);
@@ -1318,7 +1385,7 @@ public:
           bool can_next = true;
 
           for (int j = 0; j < n_draft; ++j) {
-            if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+            if (st.answer_done || ShouldForceEndThinking(st) || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
             if (st.block == Block::kAfterHeader || st.block == Block::kTool) { can_next = false; break; }
             const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(j)]);
             if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
@@ -1360,7 +1427,7 @@ public:
           std::size_t accepted = 1;
 
           for (int j = 0; j < n_draft; ++j) {
-            if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+            if (st.answer_done || ShouldForceEndThinking(st) || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
             const std::span<const float> row(all_logits.data() + static_cast<std::size_t>(j) * V, V);
             auto sel = SelectFromLogits(st, row, state.stop_at_eos(), tentative);
             if (sel.stop) {
@@ -1580,7 +1647,7 @@ public:
         t_v1 = std::chrono::steady_clock::now();
         bool can_next = true;
         for (int j = 0; j < best_M - 1; ++j) {
-          if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+          if (st.answer_done || ShouldForceEndThinking(st) || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
           if (st.block == Block::kAfterHeader || st.block == Block::kTool) { can_next = false; break; }
           const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(j)]);
           if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
@@ -1617,7 +1684,7 @@ public:
         win_nodes.push_back(0);
         int cur = 0;
         bool can_next = true;
-        while (!st.answer_done && step.selections.size() < max_tokens &&
+        while (!st.answer_done && !ShouldForceEndThinking(st) && step.selections.size() < max_tokens &&
                pos0 + accepted < max_context_ &&
                st.block != Block::kAfterHeader && st.block != Block::kTool) {
           const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(cur)]);
@@ -1786,7 +1853,7 @@ public:
       bool can_next = true;
 
       for (int j = 0; j < n_draft; ++j) {
-        if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+        if (st.answer_done || ShouldForceEndThinking(st) || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
         if (st.block == Block::kAfterHeader || st.block == Block::kTool) { can_next = false; break; }
         const auto dt = static_cast<g::TextRunnerToken>(argmax_ids[static_cast<std::size_t>(j)]);
         if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
@@ -1828,7 +1895,7 @@ public:
       std::size_t accepted = 1;
 
       for (int j = 0; j < n_draft; ++j) {
-        if (st.answer_done || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
+        if (st.answer_done || ShouldForceEndThinking(st) || step.selections.size() >= max_tokens || pos0 + accepted >= max_context_) break;
         const std::span<const float> row(all_logits.data() + static_cast<std::size_t>(j) * V, V);
         auto sel = SelectFromLogits(st, row, state.stop_at_eos(), tentative);
         if (sel.stop) {
@@ -1907,6 +1974,16 @@ public:
     CommitToken(st, token);
   }
   void CommitToken(Inkling2State& st, g::TextRunnerToken token) const {
+    if (st.block == Block::kThinking) {
+      if (token == t_end_message_) {
+        st.reasoning_budget_done = true;
+        st.reasoning_last_partial_utf8 = false;
+      } else {
+        ++st.reasoning_tokens_used;
+        st.reasoning_last_partial_utf8 =
+            (token < partial_utf8_.size()) ? partial_utf8_[token] : false;
+      }
+    }
     st.history_tokens.push_back(static_cast<std::int32_t>(token));
     if (st.history_tokens.size() > 16384)
       st.history_tokens.erase(st.history_tokens.begin(), st.history_tokens.begin() + 8192);
@@ -1942,6 +2019,745 @@ public:
     }
     for (std::size_t i = 0; i < advances.size(); ++i) CommitToken(*states[i], advances[i].token);
   }
+
+  /// Joint-Roofline batched speculative decoding across 2..4 concurrent sessions (VerifyForest / DecodeN).
+  [[nodiscard]] std::vector<g::TextDecodeStep> DecodeBatch(
+      std::span<const g::TextRunnerDecode> decodes) const override {
+    const std::size_t n_lanes = decodes.size();
+    if (n_lanes < 2 || n_lanes > Engine::kMaxDecodeBatch ||
+        !engine_->has_dflash2() || !engine_->batch_capable() || !dflash2_batch_) {
+      return g::TextModelRunner::DecodeBatch(decodes);
+    }
+
+    enum class BatchLaneMode { kInactive, kSingle, kGreedyTree, kSampledChain };
+    struct BatchLane {
+      Inkling2State* st = nullptr;
+      std::size_t max_tokens = 0;
+      std::size_t pos0 = 0;
+      std::optional<sampling::SamplerState> tentative;
+      BatchLaneMode mode = BatchLaneMode::kInactive;
+      bool greedy_fast = false;
+      bool is_probe = false;
+      bool force_end_think = false;
+      bool tree_skipped = false;
+      g::TextDecodeSelection sel0{};
+      double ewma_p = 0.5;
+      int cap = 0;
+      int chosen_draft = 0;
+      int slot_base = 0;
+      std::vector<dflash2::dflash2_beam_node> beam_pool;
+      std::vector<int> ord;
+      std::vector<dflash2_proposal> proposals;
+      std::vector<double> cand_probs;
+      std::vector<std::int32_t> tokens;
+      std::vector<int> parents;
+      std::vector<int> win_nodes;
+    };
+
+    std::vector<g::TextDecodeStep> steps(n_lanes);
+    std::vector<BatchLane> lanes(n_lanes);
+    std::size_t active_count = 0;
+
+    // Phase 1: per-lane sel0 selection & speculative/budget eligibility
+    for (std::size_t i = 0; i < n_lanes; ++i) {
+      auto& st = Require(decodes[i].state.get());
+      auto& lane = lanes[i];
+      lane.st = &st;
+      lane.max_tokens = decodes[i].max_tokens;
+      lane.pos0 = st.session().position();
+      if (lane.max_tokens == 0 || lane.pos0 >= max_context_ || st.answer_done) {
+        steps[i].stop = true;
+        steps[i].execution_plan = {.kind = g::TextExecutionPlanKind::kSerial, .physical_width = 1};
+        continue;
+      }
+
+      auto& orig_sampler = decodes[i].sampler.get();
+      lane.tentative.emplace(orig_sampler);
+      auto& tentative = *lane.tentative;
+      const bool greedy_fast =
+          gpu_argmax_ && !orig_sampler.config().logprobs.has_value() &&
+          orig_sampler.config().temperature == 0.0F && !orig_sampler.config().penalties_enabled() &&
+          !orig_sampler.ForcedToken().has_value() && !orig_sampler.NeedsConstraintMask() &&
+          st.block != Block::kAfterHeader && st.block != Block::kTool;
+      lane.greedy_fast = greedy_fast;
+      lane.ewma_p = std::clamp(st.ewma_acc / std::max(st.ewma_trials, 1e-6), 0.05, 0.95);
+
+      const auto ds0 = tentative.SaveDrawState();
+      if (ShouldForceEndThinking(st)) {
+        if (ds0.pending.has_value()) tentative.RestoreDrawState({ds0.rng, std::nullopt});
+        const g::TextRunnerToken tok = t_end_message_;
+        lane.sel0 = {.stop = false,
+                     .token = tok,
+                     .piece = Piece(st.block, tok),
+                     .logprobs = sampling::CollectLogprobs(
+                         st.session().logits(), tok, orig_sampler.config().logprobs)};
+        lane.force_end_think = true;
+      } else if (ds0.pending.has_value() && !orig_sampler.config().logprobs.has_value() &&
+                 st.block != Block::kAfterHeader && st.block != Block::kTool) {
+        const auto tok = static_cast<g::TextRunnerToken>(*ds0.pending);
+        tentative.RestoreDrawState({ds0.rng, std::nullopt});
+        const bool stop = st.stop_at_eos() && tok_->IsStop(tok);
+        lane.sel0 = {.stop = stop,
+                     .token = tok,
+                     .piece = stop ? std::string{} : Piece(st.block, tok),
+                     .logprobs = std::nullopt};
+      } else if (greedy_fast && !ds0.pending.has_value() &&
+                 st.session().last_argmax_pos() == lane.pos0 && st.session().last_argmax() >= 0 &&
+                 tentative.CanSelectArgmax(static_cast<sampling::TokenId>(st.session().last_argmax()))) {
+        const auto tok = static_cast<g::TextRunnerToken>(st.session().last_argmax());
+        const bool stop = st.stop_at_eos() && tok_->IsStop(tok);
+        lane.sel0 = {.stop = stop,
+                     .token = tok,
+                     .piece = stop ? std::string{} : Piece(st.block, tok),
+                     .logprobs = std::nullopt};
+      } else {
+        lane.sel0 = SelectFromLogits(st, st.session().logits(), st.stop_at_eos(), tentative);
+      }
+
+      if (lane.sel0.stop) {
+        orig_sampler.CopyDrawStateFrom(tentative);
+        steps[i].stop = true;
+        steps[i].terminal_logprobs = std::move(lane.sel0.logprobs);
+        steps[i].execution_plan = {.kind = g::TextExecutionPlanKind::kSerial, .physical_width = 1};
+        continue;
+      }
+
+      ++active_count;
+      const bool answer_only_end =
+          (st.answer_only && st.block == Block::kText && lane.sel0.token == t_end_message_);
+      const auto rem_think = RemainingThinkingBudget(st);
+      const bool think_exhausted = (rem_think.has_value() && *rem_think <= 1);
+      const bool can_spec =
+          !lane.force_end_think && !think_exhausted &&
+          st.session().dflash2_ready() && lane.pos0 > 0 && !answer_only_end &&
+          lane.max_tokens >= 2 && (max_context_ - lane.pos0) >= 2;
+      const bool can_rejection =
+          can_spec && !greedy_fast && dflash2_rejection_ &&
+          tentative.config().temperature > 0.0F && !tentative.ForcedToken().has_value() &&
+          !tentative.NeedsConstraintMask() && !tentative.config().logprobs.has_value() &&
+          st.block != Block::kAfterHeader && st.block != Block::kTool;
+
+      if (can_spec && greedy_fast && dflash2_tree_) {
+        if (force_m_ == 0 && st.ar_probe_rem > 0) {
+          --st.ar_probe_rem;
+          lane.mode = BatchLaneMode::kSingle;
+          lane.cap = 1;
+        } else {
+          lane.is_probe = (force_m_ == 0 && st.ar_probe_rem == 0 && st.ar_probe_next);
+          lane.mode = BatchLaneMode::kGreedyTree;
+          lane.cap = static_cast<int>(std::min<std::size_t>(
+              {static_cast<std::size_t>(dflash2_max_m_), Engine::kMaxVerify, lane.max_tokens,
+               max_context_ - lane.pos0, static_cast<std::size_t>(1 + Dflash2Engine::k_max_draft)}));
+        }
+      } else if (can_rejection) {
+        if (force_m_ == 0 && dflash2_sample_adapt_ && st.ar_probe_rem > 0) {
+          --st.ar_probe_rem;
+          lane.mode = BatchLaneMode::kSingle;
+          lane.cap = 1;
+        } else {
+          lane.is_probe =
+              (force_m_ == 0 && dflash2_sample_adapt_ && st.ar_probe_rem == 0 && st.ar_probe_next);
+          lane.mode = BatchLaneMode::kSampledChain;
+          lane.cap = static_cast<int>(std::min<std::size_t>(
+              {static_cast<std::size_t>(1 + dflash2_sample_steps_), Engine::kMaxVerify,
+               lane.max_tokens, max_context_ - lane.pos0,
+               static_cast<std::size_t>(1 + Dflash2Engine::k_max_draft)}));
+        }
+      } else {
+        lane.mode = BatchLaneMode::kSingle;
+        lane.cap = 1;
+      }
+
+      if (rem_think.has_value() && lane.mode != BatchLaneMode::kSingle) {
+        lane.cap = std::min<int>(lane.cap, static_cast<int>(std::max<std::size_t>(1, *rem_think)));
+      }
+    }
+
+    if (active_count == 0) return steps;
+
+    // Phase 2A: Pre-Draft EWMA Gate + Generate monotonically calibrated candidate probabilities
+    const std::size_t V = engine_->config().n_vocab_text;
+    const double min_ewma_g = (active_count == 2) ? 0.36 : (active_count == 3) ? 0.46 : 0.54;
+    const double min_ewma_s = (active_count == 2) ? 0.40 : (active_count == 3) ? 0.50 : 0.58;
+    double draft_ms_total = 0.0;
+
+    for (std::size_t i = 0; i < n_lanes; ++i) {
+      auto& lane = lanes[i];
+      if (lane.mode == BatchLaneMode::kInactive || lane.mode == BatchLaneMode::kSingle) continue;
+      auto& st = *lane.st;
+      if (force_m_ == 0 && !lane.is_probe) {
+        if ((lane.mode == BatchLaneMode::kGreedyTree && lane.ewma_p < min_ewma_g) ||
+            (lane.mode == BatchLaneMode::kSampledChain && lane.ewma_p < min_ewma_s)) {
+          lane.mode = BatchLaneMode::kSingle;
+          lane.cap = 1;
+          st.ar_probe_interval = std::clamp(st.ar_probe_interval, 6, 16);
+          st.ar_probe_rem = st.ar_probe_interval - 1;
+          st.ar_probe_next = true;
+          continue;
+        }
+      }
+
+      const int lane_max_d = std::min<int>(
+          {lane.cap - 1, (active_count == 2 ? 6 : 5), Dflash2Engine::k_max_draft});
+      if (lane_max_d <= 0) {
+        lane.mode = BatchLaneMode::kSingle;
+        lane.cap = 1;
+        continue;
+      }
+
+      const g::TextRunnerToken tok0 = lane.sel0.token;
+      const auto t_d0 = std::chrono::steady_clock::now();
+      if (lane.mode == BatchLaneMode::kGreedyTree) {
+        const int beam_steps =
+            lane.is_probe ? std::min(lane_max_d, 3) : std::min(lane_max_d, dflash2_beam_steps_);
+        engine_->DraftDflash2Tree(st.session(), static_cast<std::int32_t>(tok0), beam_steps, lane.beam_pool);
+        const int pool_n = static_cast<int>(lane.beam_pool.size());
+        std::vector<int> node_depth(static_cast<std::size_t>(pool_n), 0);
+        lane.ord.reserve(static_cast<std::size_t>(std::max(0, pool_n - 1)));
+        for (int u = 1; u < pool_n; ++u) {
+          const int par = lane.beam_pool[static_cast<std::size_t>(u)].parent;
+          node_depth[static_cast<std::size_t>(u)] =
+              (par >= 0 && par < u) ? (node_depth[static_cast<std::size_t>(par)] + 1) : 1;
+          if (lane.beam_pool[static_cast<std::size_t>(u)].tok >= 0 &&
+              static_cast<std::size_t>(lane.beam_pool[static_cast<std::size_t>(u)].tok) < V &&
+              node_depth[static_cast<std::size_t>(u)] <= lane_max_d) {
+            lane.ord.push_back(u);
+          }
+        }
+        std::sort(lane.ord.begin(), lane.ord.end(), [&](int a, int b) {
+          if (lane.beam_pool[static_cast<std::size_t>(a)].cum_lp !=
+              lane.beam_pool[static_cast<std::size_t>(b)].cum_lp)
+            return lane.beam_pool[static_cast<std::size_t>(a)].cum_lp >
+                   lane.beam_pool[static_cast<std::size_t>(b)].cum_lp;
+          return a < b;
+        });
+        const int max_cand = std::min<int>(lane_max_d, static_cast<int>(lane.ord.size()));
+        lane.cand_probs.reserve(static_cast<std::size_t>(max_cand));
+        for (int r = 0; r < max_cand; ++r) {
+          const int u = lane.ord[static_cast<std::size_t>(r)];
+          const double p_u = std::min(
+              1.0, dflash2_pscale_ *
+                       std::exp(dflash2_alpha_ *
+                                static_cast<double>(lane.beam_pool[static_cast<std::size_t>(u)].cum_lp)));
+          lane.cand_probs.push_back(p_u);
+        }
+      } else if (lane.mode == BatchLaneMode::kSampledChain) {
+        const int draft_req =
+            lane.is_probe ? std::min(lane_max_d, 3) : std::min(lane_max_d, dflash2_sample_steps_);
+        std::vector<float> uniforms(static_cast<std::size_t>(draft_req));
+        for (int j = 0; j < draft_req; ++j)
+          uniforms[static_cast<std::size_t>(j)] = static_cast<float>(lane.tentative->Uniform());
+        engine_->DraftDflash2Sampled(st.session(), static_cast<std::int32_t>(tok0), draft_req,
+                                     lane.tentative->config().temperature, uniforms, lane.proposals);
+        double surv = 1.0;
+        const int n_prop = static_cast<int>(lane.proposals.size());
+        lane.cand_probs.reserve(static_cast<std::size_t>(n_prop));
+        for (int k = 0; k < n_prop; ++k) {
+          const double q_k = std::clamp(static_cast<double>(lane.proposals[static_cast<std::size_t>(k)].probability), 0.0, 1.0);
+          const double p_step = std::min(1.0, 0.65 * q_k + 0.35 * lane.ewma_p);
+          surv *= p_step;
+          lane.cand_probs.push_back(surv);
+        }
+      }
+      const auto t_d1 = std::chrono::steady_clock::now();
+      draft_ms_total += std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+    }
+
+    // Phase 2B: Global Joint Roofline Knapsack against Batched AR baseline
+    static constexpr double kTBatchArMs[5] = {0.0, 21.80, 30.80, 35.70, 42.00};
+    static constexpr double kTTreeVerifyMs[13] = {
+        0.0, 21.80, 27.77, 31.31, 36.62, 42.42, 49.07, 55.10, 62.60, 68.00, 73.70, 78.00, 82.00};
+
+    std::vector<int> chosen_k(n_lanes, 0);
+    std::vector<int> best_chosen_k(n_lanes, 0);
+    int cur_samp_drafts = 0;
+    double cur_etok = static_cast<double>(active_count);
+    double best_tps = static_cast<double>(active_count) / (draft_ms_total + kTBatchArMs[active_count]);
+
+    for (int step_m = static_cast<int>(active_count) + 1;
+         step_m <= static_cast<int>(Engine::kMaxVerify); ++step_m) {
+      int best_lane = -1;
+      double best_p = -1.0;
+      for (std::size_t i = 0; i < n_lanes; ++i) {
+        const auto& lane = lanes[i];
+        if (lane.mode == BatchLaneMode::kInactive) continue;
+        if (chosen_k[i] < static_cast<int>(lane.cand_probs.size()) &&
+            1 + chosen_k[i] < lane.cap) {
+          const double p_cand = lane.cand_probs[static_cast<std::size_t>(chosen_k[i])];
+          if (p_cand > best_p) {
+            best_p = p_cand;
+            best_lane = static_cast<int>(i);
+          }
+        }
+      }
+      if (best_lane < 0) break;
+      chosen_k[static_cast<std::size_t>(best_lane)] += 1;
+      cur_etok += best_p;
+      if (lanes[static_cast<std::size_t>(best_lane)].mode == BatchLaneMode::kSampledChain) {
+        ++cur_samp_drafts;
+      }
+      const double samp_oh =
+          (cur_samp_drafts > 0) ? (1.5 + 0.45 * static_cast<double>(cur_samp_drafts)) : 0.0;
+      const double tps_m = cur_etok / (draft_ms_total + kTTreeVerifyMs[step_m] + samp_oh);
+      if (tps_m > best_tps) {
+        best_tps = tps_m;
+        best_chosen_k = chosen_k;
+      }
+    }
+
+    if (force_m_ >= 2) {
+      std::fill(best_chosen_k.begin(), best_chosen_k.end(), 0);
+      int budget_left = static_cast<int>(Engine::kMaxVerify) - static_cast<int>(active_count);
+      const int target_d = force_m_ - 1;
+      for (int r = 0; r < target_d && budget_left > 0; ++r) {
+        for (std::size_t i = 0; i < n_lanes && budget_left > 0; ++i) {
+          if (lanes[i].mode != BatchLaneMode::kInactive &&
+              best_chosen_k[i] < static_cast<int>(lanes[i].cand_probs.size()) &&
+              1 + best_chosen_k[i] < lanes[i].cap) {
+            ++best_chosen_k[i];
+            --budget_left;
+          }
+        }
+      }
+    }
+
+    int total_draft_nodes = 0;
+    for (std::size_t i = 0; i < n_lanes; ++i) total_draft_nodes += best_chosen_k[i];
+
+    // If a probe lane wanted to probe and nothing else got nodes, grant 2 probe drafts if within kMaxVerify
+    if (total_draft_nodes == 0 && force_m_ == 0) {
+      for (std::size_t i = 0; i < n_lanes; ++i) {
+        if (lanes[i].is_probe && static_cast<int>(lanes[i].cand_probs.size()) >= 2 &&
+            active_count + 2 <= Engine::kMaxVerify && lanes[i].cap >= 3) {
+          best_chosen_k[i] = 2;
+          total_draft_nodes = 2;
+          break;
+        }
+      }
+    }
+
+    const g::TextExecutionPlan batch_plan =
+        (active_count >= 2)
+            ? g::TextExecutionPlan{.kind = g::TextExecutionPlanKind::kBatched, .physical_width = active_count}
+            : g::TextExecutionPlan{.kind = g::TextExecutionPlanKind::kSerial, .physical_width = 1};
+
+    // Fast Batched AR pass-through via DecodeN (keeps ALL DFlash2 contexts hot!)
+    if (total_draft_nodes == 0) {
+      std::vector<Session*> active_sessions;
+      std::vector<std::int32_t> active_tokens;
+      std::vector<std::size_t> active_indices;
+      active_sessions.reserve(active_count);
+      active_tokens.reserve(active_count);
+      active_indices.reserve(active_count);
+      for (std::size_t i = 0; i < n_lanes; ++i) {
+        if (lanes[i].mode == BatchLaneMode::kInactive) continue;
+        active_sessions.push_back(&lanes[i].st->session());
+        active_tokens.push_back(static_cast<std::int32_t>(lanes[i].sel0.token));
+        active_indices.push_back(i);
+      }
+      try {
+        engine_->DecodeBatch(active_sessions, active_tokens);
+      } catch (...) {
+        const auto failure = std::current_exception();
+        for (const std::size_t idx : active_indices) steps[idx].failure = failure;
+        return steps;
+      }
+      for (const std::size_t idx : active_indices) {
+        auto& lane = lanes[idx];
+        auto& st = *lane.st;
+        if (!lane.cand_probs.empty() && force_m_ == 0 && tree_cool_ > 0) {
+          if (lane.is_probe) {
+            st.ar_probe_interval = std::min(16, st.ar_probe_interval * 2);
+            st.ar_probe_rem = st.ar_probe_interval;
+            st.ar_probe_next = true;
+          } else if (++st.consec_reject >= 2) {
+            st.ar_probe_interval = std::max(tree_cool_, 4);
+            st.ar_probe_rem = st.ar_probe_interval - 1;
+            st.ar_probe_next = true;
+          }
+        }
+        const g::TextRunnerToken tok0 = lane.sel0.token;
+        steps[idx].execution_plan = batch_plan;
+        steps[idx].selections.push_back(std::move(lane.sel0));
+        CommitToken(st, tok0);
+        decodes[idx].sampler.get().CopyDrawStateFrom(*lane.tentative);
+      }
+      return steps;
+    }
+
+    // Build per-lane tree/chain up to best_chosen_k[i]
+    bool want_logits = false;
+    for (std::size_t i = 0; i < n_lanes; ++i) {
+      auto& lane = lanes[i];
+      if (lane.mode == BatchLaneMode::kInactive) continue;
+      const g::TextRunnerToken tok0 = lane.sel0.token;
+      lane.chosen_draft = best_chosen_k[i];
+      if (lane.chosen_draft == 0) {
+        if (!lane.cand_probs.empty()) lane.tree_skipped = true;
+        lane.tokens = {static_cast<std::int32_t>(tok0)};
+        lane.parents = {-1};
+        continue;
+      }
+      if (lane.is_probe) lane.st->ar_probe_next = false;
+
+      if (lane.mode == BatchLaneMode::kGreedyTree) {
+        const int best_m = 1 + lane.chosen_draft;
+        std::vector<int> chosen;
+        chosen.reserve(static_cast<std::size_t>(best_m));
+        chosen.push_back(0);
+        for (int k = 0; k < lane.chosen_draft; ++k) chosen.push_back(lane.ord[static_cast<std::size_t>(k)]);
+        std::sort(chosen.begin(), chosen.end());
+        int pool_to_local[64];
+        std::fill(std::begin(pool_to_local), std::end(pool_to_local), -1);
+        lane.tokens.resize(static_cast<std::size_t>(best_m));
+        lane.parents.resize(static_cast<std::size_t>(best_m));
+        for (int m = 0; m < best_m; ++m) {
+          const int u = chosen[static_cast<std::size_t>(m)];
+          pool_to_local[u] = m;
+          if (m == 0) {
+            lane.tokens[0] = static_cast<std::int32_t>(tok0);
+            lane.parents[0] = -1;
+          } else {
+            const int pu = lane.beam_pool[static_cast<std::size_t>(u)].parent;
+            const int pl = (pu >= 0 && pu < 64) ? pool_to_local[pu] : -1;
+            if (pl < 0 || pl >= m)
+              throw std::runtime_error("inkling2: batch dflash2 tree prefix-closure invariant violated");
+            lane.tokens[static_cast<std::size_t>(m)] = lane.beam_pool[static_cast<std::size_t>(u)].tok;
+            lane.parents[static_cast<std::size_t>(m)] = pl;
+          }
+        }
+      } else if (lane.mode == BatchLaneMode::kSampledChain) {
+        const int eff_draft = lane.chosen_draft;
+        lane.proposals.resize(static_cast<std::size_t>(eff_draft));
+        lane.tokens.reserve(1 + static_cast<std::size_t>(eff_draft));
+        lane.parents.reserve(1 + static_cast<std::size_t>(eff_draft));
+        lane.tokens.push_back(static_cast<std::int32_t>(tok0));
+        lane.parents.push_back(-1);
+        for (int j = 0; j < eff_draft; ++j) {
+          const auto pt = lane.proposals[static_cast<std::size_t>(j)].token;
+          if (pt < 0 || static_cast<std::size_t>(pt) >= V)
+            throw std::runtime_error("inkling2: dflash2 batch sampled invalid token id");
+          lane.tokens.push_back(pt);
+          lane.parents.push_back(j);
+        }
+        want_logits = true;
+      }
+    }
+
+    // Phase 3: Single VerifyForest forward pass across all active lanes
+    std::vector<Engine::ForestSlice> slices;
+    std::vector<std::size_t> active_indices;
+    slices.reserve(active_count);
+    active_indices.reserve(active_count);
+    int global_offset = 0;
+    for (std::size_t i = 0; i < n_lanes; ++i) {
+      auto& lane = lanes[i];
+      if (lane.mode == BatchLaneMode::kInactive) continue;
+      lane.slot_base = global_offset;
+      global_offset += static_cast<int>(lane.tokens.size());
+      slices.push_back({.session = &lane.st->session(), .tokens = lane.tokens, .parents = lane.parents});
+      active_indices.push_back(i);
+    }
+
+    std::vector<std::int32_t> argmax_ids;
+    std::vector<float> all_logits;
+    try {
+      engine_->VerifyForest(slices, want_logits, argmax_ids, want_logits ? &all_logits : nullptr);
+    } catch (...) {
+      const auto failure = std::current_exception();
+      for (const std::size_t idx : active_indices) steps[idx].failure = failure;
+      return steps;
+    }
+
+    // Phase 4: Per-lane accept/reject, adaptive cooling, and commit packing
+    std::vector<Engine::ForestCommit> commits;
+    commits.reserve(active_count);
+
+    for (const std::size_t idx : active_indices) {
+      auto& lane = lanes[idx];
+      auto& st = *lane.st;
+      auto& tentative = *lane.tentative;
+      auto& step = steps[idx];
+      step.execution_plan = batch_plan;
+
+      const g::TextRunnerToken tok0 = lane.sel0.token;
+      step.selections.push_back(std::move(lane.sel0));
+      CommitToken(st, tok0);
+      tentative.Accept(static_cast<sampling::TokenId>(tok0));
+      lane.win_nodes.clear();
+      lane.win_nodes.push_back(lane.slot_base);
+      std::size_t accepted = 1;
+      std::size_t acc_d = 0;
+      std::int32_t next_arg = -1;
+
+      if (lane.mode == BatchLaneMode::kGreedyTree && lane.tokens.size() >= 2) {
+        int cur_l = 0;
+        bool can_next = true;
+        const int best_m = static_cast<int>(lane.tokens.size());
+        while (!st.answer_done && !ShouldForceEndThinking(st) &&
+               step.selections.size() < lane.max_tokens &&
+               lane.pos0 + accepted < max_context_ &&
+               st.block != Block::kAfterHeader && st.block != Block::kTool) {
+          const auto dt = static_cast<g::TextRunnerToken>(
+              argmax_ids[static_cast<std::size_t>(lane.slot_base + cur_l)]);
+          if (!tentative.CanSelectArgmax(static_cast<sampling::TokenId>(dt))) { can_next = false; break; }
+          if (st.stop_at_eos() && tok_->IsStop(dt)) {
+            step.stop = true;
+            can_next = false;
+            break;
+          }
+          int match_child = -1;
+          for (int m = cur_l + 1; m < best_m; ++m) {
+            if (lane.parents[static_cast<std::size_t>(m)] == cur_l &&
+                static_cast<g::TextRunnerToken>(lane.tokens[static_cast<std::size_t>(m)]) == dt) {
+              match_child = m;
+              break;
+            }
+          }
+          if (match_child < 0) {
+            tentative.DeferSample(static_cast<sampling::TokenId>(dt));
+            break;
+          }
+          g::TextDecodeSelection sel{.stop = false, .token = dt, .piece = Piece(st.block, dt), .logprobs = std::nullopt};
+          step.selections.push_back(std::move(sel));
+          CommitToken(st, dt);
+          tentative.Accept(static_cast<sampling::TokenId>(dt));
+          lane.win_nodes.push_back(lane.slot_base + match_child);
+          cur_l = match_child;
+          ++accepted;
+          ++acc_d;
+        }
+        const int win_last = lane.win_nodes.back();
+        const std::int32_t raw_next =
+            (static_cast<std::size_t>(win_last) < argmax_ids.size()) ? argmax_ids[static_cast<std::size_t>(win_last)] : -1;
+        next_arg =
+            (can_next && raw_next >= 0 && !st.answer_done && !ShouldForceEndThinking(st) &&
+             st.block != Block::kAfterHeader && st.block != Block::kTool &&
+             tentative.CanSelectArgmax(static_cast<sampling::TokenId>(raw_next)))
+                ? raw_next
+                : -1;
+
+        const double trials =
+            static_cast<double>(std::min<std::size_t>(acc_d + 1, static_cast<std::size_t>(best_m - 1)));
+        st.ewma_acc = ewma_gamma_ * st.ewma_acc + static_cast<double>(acc_d);
+        st.ewma_trials = ewma_gamma_ * st.ewma_trials + trials;
+        const double ewma_rate = st.ewma_acc / std::max(st.ewma_trials, 1e-6);
+        const bool low_ewma = (ewma_rate < dflash2_cool_thr_);
+        if (tree_cool_ > 0 && force_m_ == 0) {
+          if (lane.is_probe) {
+            if (acc_d == 0 || low_ewma) {
+              st.ar_probe_interval = std::min(32, st.ar_probe_interval * 2);
+              st.ar_probe_rem = st.ar_probe_interval;
+              st.ar_probe_next = true;
+            } else {
+              st.ar_probe_interval = std::max(tree_cool_, 4);
+              st.consec_reject = 0;
+            }
+          } else if (low_ewma && acc_d <= 1) {
+            st.ar_probe_interval = std::max(tree_cool_, 4);
+            st.ar_probe_rem = st.ar_probe_interval - 1;
+            st.ar_probe_next = true;
+          } else if (acc_d > 0) {
+            st.consec_reject = 0;
+            st.ar_probe_interval = std::max(tree_cool_, 4);
+          }
+        }
+        step.draft_rounds = 1;
+        step.draft_tokens = static_cast<std::size_t>(best_m - 1);
+        step.draft_accepted_tokens = acc_d;
+      } else if (lane.mode == BatchLaneMode::kSampledChain && lane.tokens.size() >= 2) {
+        const int eff_draft = static_cast<int>(lane.proposals.size());
+        const auto& scfg = tentative.config();
+        const bool fast_unfiltered_softmax =
+            (scfg.temperature > 0.0F && scfg.top_k <= 0 && scfg.top_p >= 1.0F &&
+             scfg.min_p <= 0.0F && !scfg.penalties_enabled() &&
+             !tentative.ForcedToken().has_value() && !tentative.NeedsConstraintMask());
+        const double inv_temp = fast_unfiltered_softmax ? (1.0 / static_cast<double>(scfg.temperature)) : 1.0;
+
+        for (int j = 0; j < eff_draft; ++j) {
+          if (st.answer_done || ShouldForceEndThinking(st) ||
+              step.selections.size() >= lane.max_tokens || lane.pos0 + accepted >= max_context_) break;
+          if (st.block == Block::kAfterHeader || st.block == Block::kTool) break;
+          const std::span<const float> row(
+              all_logits.data() + static_cast<std::size_t>(lane.slot_base + j) * V, V);
+          const auto& prop = lane.proposals[static_cast<std::size_t>(j)];
+          const auto p_tok = static_cast<sampling::TokenId>(prop.token);
+          bool ok = false;
+          sampling::TokenId chosen_id = p_tok;
+
+          if (fast_unfiltered_softmax) {
+            const float* rp = row.data();
+            float max_l = rp[0];
+            for (std::size_t v = 1; v < V; ++v) {
+              if (rp[v] > max_l) max_l = rp[v];
+            }
+            const float inv_tf = static_cast<float>(inv_temp);
+            double sum_exp = 0.0;
+            for (std::size_t v = 0; v < V; ++v) {
+              sum_exp += static_cast<double>(std::exp((rp[v] - max_l) * inv_tf));
+            }
+            const double inv_sum = 1.0 / sum_exp;
+            const double target_p =
+                static_cast<double>(std::exp((rp[p_tok] - max_l) * inv_tf)) * inv_sum;
+            const double u_acc = tentative.Uniform();
+            ok = (prop.probability > 0.0f) &&
+                 (u_acc * static_cast<double>(prop.probability) < target_p);
+            if (!ok) {
+              std::uint32_t uniq_ids[dflash2::k_top_k];
+              double uniq_q[dflash2::k_top_k];
+              int n_uniq = 0;
+              for (std::size_t c = 0; c < dflash2::k_top_k; ++c) {
+                const std::uint32_t cid = prop.ids[c];
+                const double cq = static_cast<double>(prop.probabilities[c]);
+                if (cid >= V || cq <= 0.0) continue;
+                int found = -1;
+                for (int u = 0; u < n_uniq; ++u) {
+                  if (uniq_ids[u] == cid) { found = u; break; }
+                }
+                if (found >= 0) uniq_q[found] += cq;
+                else { uniq_ids[n_uniq] = cid; uniq_q[n_uniq] = cq; ++n_uniq; }
+              }
+              double overlap_mass = 0.0;
+              for (int u = 0; u < n_uniq; ++u) {
+                const double pv =
+                    static_cast<double>(std::exp((rp[uniq_ids[u]] - max_l) * inv_tf)) * inv_sum;
+                overlap_mass += std::min(pv, uniq_q[u]);
+              }
+              const double res_total = std::max(0.0, 1.0 - overlap_mass);
+              if (res_total <= 1e-15) {
+                double thresh = tentative.Uniform();
+                chosen_id = static_cast<sampling::TokenId>(V - 1);
+                for (std::size_t v = 0; v < V; ++v) {
+                  thresh -= static_cast<double>(std::exp((rp[v] - max_l) * inv_tf)) * inv_sum;
+                  if (thresh <= 0.0) { chosen_id = static_cast<sampling::TokenId>(v); break; }
+                }
+              } else {
+                double thresh = tentative.Uniform() * res_total;
+                chosen_id = static_cast<sampling::TokenId>(V - 1);
+                for (std::size_t v = 0; v < V; ++v) {
+                  double pv = static_cast<double>(std::exp((rp[v] - max_l) * inv_tf)) * inv_sum;
+                  for (int u = 0; u < n_uniq; ++u) {
+                    if (uniq_ids[u] == v) {
+                      pv = std::max(0.0, pv - uniq_q[u]);
+                      break;
+                    }
+                  }
+                  if (pv <= 0.0) continue;
+                  thresh -= pv;
+                  if (thresh <= 0.0) {
+                    chosen_id = static_cast<sampling::TokenId>(v);
+                    break;
+                  }
+                }
+              }
+            }
+          } else {
+            const auto target_dist = tentative.Distribution(row);
+            ok = (prop.probability > 0.0f) &&
+                 (tentative.Uniform() * static_cast<double>(prop.probability) < target_dist.probability(p_tok));
+            chosen_id =
+                ok ? p_tok
+                   : target_dist.SampleResidual(prop.ids, prop.probabilities, tentative.mutable_rng_state());
+          }
+
+          const auto dt = static_cast<g::TextRunnerToken>(chosen_id);
+          const bool stop = st.stop_at_eos() && tok_->IsStop(dt);
+          if (stop) {
+            step.stop = true;
+            break;
+          }
+          if (ok) {
+            g::TextDecodeSelection sel{.stop = false, .token = dt, .piece = Piece(st.block, dt), .logprobs = std::nullopt};
+            step.selections.push_back(std::move(sel));
+            CommitToken(st, dt);
+            tentative.Accept(chosen_id);
+            lane.win_nodes.push_back(lane.slot_base + j + 1);
+            ++accepted;
+            ++acc_d;
+          } else {
+            tentative.DeferSample(chosen_id);
+            break;
+          }
+        }
+
+        const double trials =
+            static_cast<double>(std::min<std::size_t>(acc_d + 1, static_cast<std::size_t>(eff_draft)));
+        st.ewma_acc = ewma_gamma_ * st.ewma_acc + static_cast<double>(acc_d);
+        st.ewma_trials = ewma_gamma_ * st.ewma_trials + trials;
+        const double ewma_rate = st.ewma_acc / std::max(st.ewma_trials, 1e-6);
+        if (dflash2_sample_adapt_ && tree_cool_ > 0 && force_m_ == 0) {
+          if (lane.is_probe) {
+            if (acc_d == 0 || ewma_rate < dflash2_cool_thr_) {
+              st.ar_probe_interval = std::min(24, st.ar_probe_interval * 2);
+              st.ar_probe_rem = st.ar_probe_interval;
+              st.ar_probe_next = true;
+            } else {
+              st.ar_probe_interval = std::max(tree_cool_, 4);
+              st.consec_reject = 0;
+            }
+          } else if (ewma_rate < dflash2_cool_thr_ && acc_d == 0) {
+            st.ar_probe_interval = std::max(tree_cool_, 4);
+            st.ar_probe_rem = st.ar_probe_interval - 1;
+            st.ar_probe_next = true;
+          } else if (acc_d > 0) {
+            st.consec_reject = 0;
+            st.ar_probe_interval = std::max(tree_cool_, 4);
+          }
+        }
+        step.draft_rounds = 1;
+        step.draft_tokens = static_cast<std::size_t>(eff_draft);
+        step.draft_accepted_tokens = acc_d;
+      } else {
+        if (lane.tree_skipped && tree_cool_ > 0 && force_m_ == 0) {
+          if (lane.is_probe) {
+            st.ar_probe_interval = std::min(16, st.ar_probe_interval * 2);
+            st.ar_probe_rem = st.ar_probe_interval;
+            st.ar_probe_next = true;
+          } else if (++st.consec_reject >= 2) {
+            st.ar_probe_interval = std::max(tree_cool_, 4);
+            st.ar_probe_rem = st.ar_probe_interval - 1;
+            st.ar_probe_next = true;
+          }
+        }
+        if (lane.greedy_fast && !st.answer_done && !ShouldForceEndThinking(st) &&
+            step.selections.size() < lane.max_tokens &&
+            st.block != Block::kAfterHeader && st.block != Block::kTool) {
+          const std::int32_t raw_next =
+              (static_cast<std::size_t>(lane.slot_base) < argmax_ids.size())
+                  ? argmax_ids[static_cast<std::size_t>(lane.slot_base)]
+                  : -1;
+          if (raw_next >= 0 && tentative.CanSelectArgmax(static_cast<sampling::TokenId>(raw_next))) {
+            next_arg = raw_next;
+          }
+        }
+      }
+
+      const int win_last = lane.win_nodes.back();
+      const float* host_ptr =
+          want_logits ? (all_logits.data() + static_cast<std::size_t>(win_last) * V) : nullptr;
+      commits.push_back({.session = &st.session(),
+                         .pos0 = lane.pos0,
+                         .slot_base = lane.slot_base,
+                         .win_nodes = lane.win_nodes,
+                         .last_argmax_tok = next_arg,
+                         .host_logits = host_ptr});
+    }
+
+    // Phase 5: Single batched GPU CommitForest (1 stream sync total), then update host sampler states
+    try {
+      engine_->CommitForest(commits);
+    } catch (...) {
+      const auto failure = std::current_exception();
+      for (const std::size_t idx : active_indices) steps[idx].failure = failure;
+      return steps;
+    }
+
+    for (const std::size_t idx : active_indices) {
+      decodes[idx].sampler.get().CopyDrawStateFrom(*lanes[idx].tentative);
+    }
+    return steps;
+  }
+
   [[nodiscard]] std::optional<g::TextDecodeSelection> PreviewFirstToken(
       g::TextRunnerState& state, sampling::SamplerState& sampler) const override {
     return SelectNext(state, sampler);
@@ -2166,6 +2982,7 @@ private:
   double ewma_gamma_{0.78};
   bool dflash2_rejection_{true};
   bool dflash2_tree_{true};
+  bool dflash2_batch_{true};
   bool dflash2_sample_adapt_{true};
   int dflash2_max_m_{8};
   int dflash2_beam_steps_{7};
@@ -2181,6 +2998,7 @@ private:
   mutable double prof_verify_ms_{0.0};
   mutable hipStream_t vision_stream_ = nullptr;
   g::TextRunnerToken t_header_{}, t_text_{}, t_thinking_{}, t_end_message_{}, t_invoke_{};
+  std::vector<bool> partial_utf8_;
 };
 
 /// The layout of the identity text (schema line, artifact id, tokenizer/template hash, state ABI)

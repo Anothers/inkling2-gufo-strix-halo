@@ -224,14 +224,17 @@ void AttnDecodeSeq(hipStream_t s, const AttnArgs& a, int nb);
 struct TreeVerifyMeta {
   int pos[12];
   int depth[12];
-  int anc3[12][3];        // [0]=parent, [1]=grandparent, [2]=great-grandparent (<0 => slot conv lag)
-  int anc_by_dep[12][12]; // anc_by_dep[m][dep] = node index of ancestor at depth `dep`
+  int anc3[12][3];        // [0]=parent, [1]=grandparent, [2]=great-grandparent (<0 => slot conv lag); GLOBAL node indices 0..nb-1
+  int anc_by_dep[12][12]; // anc_by_dep[m][dep] = LOCAL slot offset (0..slice_k-1) of ancestor at depth `dep`
+  int root_pos[12];       // per-node session root position pos0_b
+  int local_slot[12];     // per-node local slot index inside its session (0..slice_k-1)
   int pos0;
 };
 struct WinCommitArgs {
   int n_acc;
   int pos0;
-  int win_nodes[12];
+  int slot_base;          // global node offset of this session's root in the forest (0 for single-session)
+  int win_nodes[12];      // GLOBAL node indices in [slot_base, slot_base + slice_k)
 };
 void KvPrepTree(hipStream_t s, const KvPrepArgs& a, int nb, const TreeVerifyMeta* meta,
                 float* rec_base, int slot_idx);
