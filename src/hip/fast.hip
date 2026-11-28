@@ -907,11 +907,12 @@ __global__ void __launch_bounds__(BW * WS)
 }
 
 
-__global__ void k_build_moe_coal(const int* __restrict__ ids, const float* __restrict__ wts, int n,
-                                 CoalGroup* __restrict__ out) {
-  __shared__ int se[64];
-  __shared__ int scnt[64];
-  __shared__ int sgid_head[64];
+__global__ void __launch_bounds__(128)
+    k_build_moe_coal(const int* __restrict__ ids, const float* __restrict__ wts, int n,
+                     CoalGroup* __restrict__ out) {
+  __shared__ int se[96];
+  __shared__ int scnt[96];
+  __shared__ int sgid_head[96];
   const int t = threadIdx.x;
   if (t < n) se[t] = ids[t];
   __syncthreads();
@@ -1069,6 +1070,423 @@ __global__ void __launch_bounds__(BW * WS)
     case 3: run_m(CoalI<3>{}); break;
     default: run_m(CoalI<4>{}); break;
   }
+}
+
+// ---------------- Zero-LDS PreQuant Coalesced MoE v2 (0 B LDS, 0 Spill, 0-ULP Bit-Exact) ----------------
+template <int FMT, int K>
+__device__ __forceinline__ void coal_v2_step(const uint8_t* row_ptr, int u, int cnt, int res,
+                                             const v4u* q0, const float* s0,
+                                             const v4u* q1, const float* s1,
+                                             const v4u* q2, const float* s2,
+                                             const v4u* q3, const float* s3,
+                                             float& acc0, float& acc1, float& acc2, float& acc3) {
+  constexpr int BY = Fm<FMT>::BYTES;
+  constexpr int NU = K / Fm<FMT>::UEL;
+  constexpr int CPU = Fm<FMT>::UEL / 16;
+  constexpr int PLQ = CPU * NU;
+  constexpr int PLS = K / 16;
+  const uint8_t* p = row_ptr + static_cast<size_t>(u) * BY;
+
+  if constexpr (FMT == FMT_Q8) {
+    const v4u w0 = *(const v4u_a2*)(p + 2);
+    const v4u w1 = *(const v4u_a2*)(p + 18);
+    const float d = __half2float(*(const __half*)p);
+    auto eval_one = [&](const v4u* aq, const float* asc, float& acc) {
+      const v4u a0 = aq[0 * NU + u], a1 = aq[1 * NU + u];
+      int t0 = dot4(w0.x, a0.x, 0); t0 = dot4(w0.y, a0.y, t0); t0 = dot4(w0.z, a0.z, t0); t0 = dot4(w0.w, a0.w, t0);
+      int t1 = dot4(w1.x, a1.x, 0); t1 = dot4(w1.y, a1.y, t1); t1 = dot4(w1.z, a1.z, t1); t1 = dot4(w1.w, a1.w, t1);
+      acc += d * (asc[2 * u + 0] * (float)t0 + asc[2 * u + 1] * (float)t1);
+      if (res) {
+        const v4u b0 = aq[PLQ + 0 * NU + u], b1 = aq[PLQ + 1 * NU + u];
+        int r0 = dot4(w0.x, b0.x, 0); r0 = dot4(w0.y, b0.y, r0); r0 = dot4(w0.z, b0.z, r0); r0 = dot4(w0.w, b0.w, r0);
+        int r1 = dot4(w1.x, b1.x, 0); r1 = dot4(w1.y, b1.y, r1); r1 = dot4(w1.z, b1.z, r1); r1 = dot4(w1.w, b1.w, r1);
+        acc += d * (asc[PLS + 2 * u + 0] * (float)r0 + asc[PLS + 2 * u + 1] * (float)r1);
+      }
+    };
+    eval_one(q0, s0, acc0);
+    if (cnt >= 2) eval_one(q1, s1, acc1);
+    if (cnt >= 3) eval_one(q2, s2, acc2);
+    if (cnt >= 4) eval_one(q3, s3, acc3);
+  } else {
+    const uint32_t sw = *(const uint32_t*)p;
+    const v4u wq0 = *(const v4u_a4*)(p + 4);
+    const v4u wq1 = *(const v4u_a4*)(p + 20);
+    const uint32_t w[8] = {wq0.x, wq0.y, wq0.z, wq0.w, wq1.x, wq1.y, wq1.z, wq1.w};
+    uint32_t l0_arr[4], l1_arr[4], h0_arr[4], h1_arr[4];
+    float ds_arr[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t wu0 = w[2 * s], wu1 = w[2 * s + 1];
+      l0_arr[s] = dec4(wu0 & 0x0F0F0F0Fu);
+      l1_arr[s] = dec4(wu1 & 0x0F0F0F0Fu);
+      h0_arr[s] = dec4((wu0 >> 4) & 0x0F0F0F0Fu);
+      h1_arr[s] = dec4((wu1 >> 4) & 0x0F0F0F0Fu);
+      ds_arr[s] = ue4m3((sw >> (8 * s)) & 0xFFu);
+    }
+    auto eval_nv = [&](const v4u* aq, const float* asc, float& acc) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const v4u a = aq[s * NU + u];
+        int t = dot4(l0_arr[s], a.x, 0);
+        t = dot4(l1_arr[s], a.y, t);
+        t = dot4(h0_arr[s], a.z, t);
+        t = dot4(h1_arr[s], a.w, t);
+        acc += ds_arr[s] * asc[u * 4 + s] * (float)t;
+      }
+      if (res) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const v4u b = aq[PLQ + s * NU + u];
+          int t = dot4(l0_arr[s], b.x, 0);
+          t = dot4(l1_arr[s], b.y, t);
+          t = dot4(h0_arr[s], b.z, t);
+          t = dot4(h1_arr[s], b.w, t);
+          acc += ds_arr[s] * asc[PLS + u * 4 + s] * (float)t;
+        }
+      }
+    };
+    eval_nv(q0, s0, acc0);
+    if (cnt >= 2) eval_nv(q1, s1, acc1);
+    if (cnt >= 3) eval_nv(q2, s2, acc2);
+    if (cnt >= 4) eval_nv(q3, s3, acc3);
+  }
+}
+
+template <int FMT, int K, int LPR, int NIT, int BW>
+__global__ void __launch_bounds__(BW * WS)
+    k_moe_gu_coal_v2(const uint8_t* __restrict__ W, const float* __restrict__ escale,
+                     const v4u* __restrict__ in_aq, const float* __restrict__ in_asc,
+                     const CoalGroup* __restrict__ coal, float* __restrict__ a,
+                     int FF, float beta, float lb, int res) {
+  const CoalGroup g = coal[blockIdx.x];
+  const int cnt = g.cnt;
+  if (cnt <= 0) return;
+  constexpr int NU = K / Fm<FMT>::UEL, CPU = Fm<FMT>::UEL / 16, RPP = WS / LPR / 2;
+  constexpr size_t Q_STRIDE = 2 * CPU * NU;
+  constexpr size_t S_STRIDE = 2 * (K / 16);
+
+  const int p0 = g.p_idx[0];
+  const int p1 = (cnt >= 2) ? g.p_idx[1] : p0;
+  const int p2 = (cnt >= 3) ? g.p_idx[2] : p0;
+  const int p3 = (cnt >= 4) ? g.p_idx[3] : p0;
+
+  const v4u* q0 = in_aq + (size_t)(p0 >> 3) * Q_STRIDE;
+  const v4u* q1 = in_aq + (size_t)(p1 >> 3) * Q_STRIDE;
+  const v4u* q2 = in_aq + (size_t)(p2 >> 3) * Q_STRIDE;
+  const v4u* q3 = in_aq + (size_t)(p3 >> 3) * Q_STRIDE;
+  const float* s0 = in_asc + (size_t)(p0 >> 3) * S_STRIDE;
+  const float* s1 = in_asc + (size_t)(p1 >> 3) * S_STRIDE;
+  const float* s2 = in_asc + (size_t)(p2 >> 3) * S_STRIDE;
+  const float* s3 = in_asc + (size_t)(p3 >> 3) * S_STRIDE;
+
+  const int e = g.e, rbk = blockIdx.y;
+  const float sc = escale ? escale[e] : 1.f;
+  const size_t rb = (size_t)NU * Fm<FMT>::BYTES;
+  const uint8_t* We = W + (size_t)e * 2 * FF * rb;
+  const int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g_id = lane / LPR, lir = lane % LPR,
+            isup = g_id & 1, pg = g_id >> 1;
+  const int base = (rbk * BW + wave) * RPP * NIT;
+
+#pragma unroll
+  for (int it = 0; it < NIT; ++it) {
+    const int j = base + it * RPP + pg;
+    const int jj = j < FF ? j : FF - 1;
+    const uint8_t* row_ptr = We + rb * (isup ? FF + jj : jj);
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+#pragma unroll
+    for (int u0 = 0; u0 < NU; u0 += LPR) {
+      const int u = u0 + lir;
+      if ((NU % LPR == 0) || u < NU) {
+        coal_v2_step<FMT, K>(row_ptr, u, cnt, res, q0, s0, q1, s1, q2, s2, q3, s3,
+                             acc0, acc1, acc2, acc3);
+      }
+    }
+#pragma unroll
+    for (int off = LPR / 2; off > 0; off >>= 1) {
+      acc0 += __shfl_xor(acc0, off, WS);
+      if (cnt >= 2) acc1 += __shfl_xor(acc1, off, WS);
+      if (cnt >= 3) acc2 += __shfl_xor(acc2, off, WS);
+      if (cnt >= 4) acc3 += __shfl_xor(acc3, off, WS);
+    }
+    const float ot0 = __shfl_xor(acc0, LPR, WS);
+    if (!isup && lir == 0 && j < FF) a[(size_t)p0 * FF + j] = situ(acc0 * sc, ot0 * sc, beta, lb);
+    if (cnt >= 2) {
+      const float ot1 = __shfl_xor(acc1, LPR, WS);
+      if (!isup && lir == 0 && j < FF) a[(size_t)p1 * FF + j] = situ(acc1 * sc, ot1 * sc, beta, lb);
+    }
+    if (cnt >= 3) {
+      const float ot2 = __shfl_xor(acc2, LPR, WS);
+      if (!isup && lir == 0 && j < FF) a[(size_t)p2 * FF + j] = situ(acc2 * sc, ot2 * sc, beta, lb);
+    }
+    if (cnt >= 4) {
+      const float ot3 = __shfl_xor(acc3, LPR, WS);
+      if (!isup && lir == 0 && j < FF) a[(size_t)p3 * FF + j] = situ(acc3 * sc, ot3 * sc, beta, lb);
+    }
+  }
+}
+
+template <int FMT, int K, int LPR, int NIT, int BW>
+__global__ void __launch_bounds__(BW * WS)
+    k_moe_down_e_coal_v2(const uint8_t* __restrict__ W, const float* __restrict__ escale,
+                         const v4u* __restrict__ in_aq, const float* __restrict__ in_asc,
+                         const CoalGroup* __restrict__ coal, float* __restrict__ yp, int D, int res) {
+  const CoalGroup g = coal[blockIdx.x];
+  const int cnt = g.cnt;
+  if (cnt <= 0) return;
+  constexpr int NU = K / Fm<FMT>::UEL, CPU = Fm<FMT>::UEL / 16, RPW = WS / LPR;
+  constexpr size_t Q_STRIDE = 2 * CPU * NU;
+  constexpr size_t S_STRIDE = 2 * (K / 16);
+
+  const int p0 = g.p_idx[0];
+  const int p1 = (cnt >= 2) ? g.p_idx[1] : p0;
+  const int p2 = (cnt >= 3) ? g.p_idx[2] : p0;
+  const int p3 = (cnt >= 4) ? g.p_idx[3] : p0;
+
+  const v4u* q0 = in_aq + (size_t)p0 * Q_STRIDE;
+  const v4u* q1 = in_aq + (size_t)p1 * Q_STRIDE;
+  const v4u* q2 = in_aq + (size_t)p2 * Q_STRIDE;
+  const v4u* q3 = in_aq + (size_t)p3 * Q_STRIDE;
+  const float* s0 = in_asc + (size_t)p0 * S_STRIDE;
+  const float* s1 = in_asc + (size_t)p1 * S_STRIDE;
+  const float* s2 = in_asc + (size_t)p2 * S_STRIDE;
+  const float* s3 = in_asc + (size_t)p3 * S_STRIDE;
+
+  const int e = g.e, rbk = blockIdx.y;
+  const float sc = escale ? escale[e] : 1.f;
+  const float ew0 = g.w[0] * sc;
+  const float ew1 = (cnt >= 2) ? (g.w[1] * sc) : 0.f;
+  const float ew2 = (cnt >= 3) ? (g.w[2] * sc) : 0.f;
+  const float ew3 = (cnt >= 4) ? (g.w[3] * sc) : 0.f;
+
+  const size_t rb = (size_t)NU * Fm<FMT>::BYTES;
+  const int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g_id = lane / LPR, lir = lane % LPR;
+  const int base = (rbk * BW + wave) * RPW * NIT;
+
+#pragma unroll
+  for (int it = 0; it < NIT; ++it) {
+    const int row = base + it * RPW + g_id;
+    const int rr = row < D ? row : D - 1;
+    const uint8_t* row_ptr = W + ((size_t)e * D + rr) * rb;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+#pragma unroll
+    for (int u0 = 0; u0 < NU; u0 += LPR) {
+      const int u = u0 + lir;
+      if ((NU % LPR == 0) || u < NU) {
+        coal_v2_step<FMT, K>(row_ptr, u, cnt, res, q0, s0, q1, s1, q2, s2, q3, s3,
+                             acc0, acc1, acc2, acc3);
+      }
+    }
+#pragma unroll
+    for (int off = LPR / 2; off > 0; off >>= 1) {
+      acc0 += __shfl_xor(acc0, off, WS);
+      if (cnt >= 2) acc1 += __shfl_xor(acc1, off, WS);
+      if (cnt >= 3) acc2 += __shfl_xor(acc2, off, WS);
+      if (cnt >= 4) acc3 += __shfl_xor(acc3, off, WS);
+    }
+    if (row < D && lir == 0) {
+      yp[(size_t)p0 * D + row] = ew0 * acc0;
+      if (cnt >= 2) yp[(size_t)p1 * D + row] = ew1 * acc1;
+      if (cnt >= 3) yp[(size_t)p2 * D + row] = ew2 * acc2;
+      if (cnt >= 4) yp[(size_t)p3 * D + row] = ew3 * acc3;
+    }
+  }
+}
+
+// ---------------- Three-stage IEEE-754 Exact Compact Top-256 & ExpSum Sampler ----------------
+__device__ __forceinline__ bool better_cand(float av, int ai, float bv, int bi) {
+  return (av > bv) || (av == bv && ai < bi);
+}
+
+__global__ void __launch_bounds__(256)
+    k_compact_part_top4(const float* __restrict__ logits, int n_rows, int V,
+                        float* __restrict__ part_top_v, int* __restrict__ part_top_i,
+                        float* __restrict__ part_unseen) {
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  __shared__ int picked[4];
+  const int part = blockIdx.x;
+  const int row = blockIdx.y;
+  if (row >= n_rows) return;
+  const float* rp = logits + (size_t)row * V;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int stride = gridDim.x * blockDim.x;
+  const int start = part * blockDim.x + tid;
+
+  for (int r = 0; r < 4; ++r) {
+    float bv = -INFINITY;
+    int bi = V;
+    for (int idx = start; idx < V; idx += stride) {
+      if ((r >= 1 && idx == picked[0]) || (r >= 2 && idx == picked[1]) ||
+          (r >= 3 && idx == picked[2])) {
+        continue;
+      }
+      const float v = rp[idx];
+      if (isfinite(v) && better_cand(v, idx, bv, bi)) {
+        bv = v;
+        bi = idx;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor(bv, off, 32);
+      const int oi = __shfl_xor(bi, off, 32);
+      if (better_cand(ov, oi, bv, bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      sv[wave] = bv;
+      si[wave] = bi;
+    }
+    __syncthreads();
+    if (wave == 0) {
+      float wv = (lane < 8) ? sv[lane] : -INFINITY;
+      int wi = (lane < 8) ? si[lane] : V;
+#pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(wv, off, 32);
+        const int oi = __shfl_xor(wi, off, 32);
+        if (better_cand(ov, oi, wv, wi)) {
+          wv = ov;
+          wi = oi;
+        }
+      }
+      if (lane == 0) {
+        const int out_off = (row * CompactSampleScratch::kParts + part) * 4 + r;
+        part_top_v[out_off] = wv;
+        part_top_i[out_off] = wi;
+        picked[r] = wi;
+      }
+    }
+    __syncthreads();
+  }
+
+  // Round 5: strict upper bound of all remaining elements in this partition
+  float uv = -INFINITY;
+  for (int idx = start; idx < V; idx += stride) {
+    if (idx == picked[0] || idx == picked[1] || idx == picked[2] || idx == picked[3]) continue;
+    const float v = rp[idx];
+    if (isfinite(v) && v > uv) uv = v;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) uv = fmaxf(uv, __shfl_xor(uv, off, 32));
+  if (lane == 0) sv[wave] = uv;
+  __syncthreads();
+  if (wave == 0) {
+    float wv = (lane < 8) ? sv[lane] : -INFINITY;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) wv = fmaxf(wv, __shfl_xor(wv, off, 32));
+    if (lane == 0) part_unseen[row * CompactSampleScratch::kParts + part] = wv;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    k_compact_merge_top256(const float* __restrict__ part_top_v, const int* __restrict__ part_top_i,
+                           const float* __restrict__ part_unseen, int n_rows, int V,
+                           CompactSampleSummary* __restrict__ out_rows) {
+  __shared__ float sh_v[512];
+  __shared__ int sh_i[512];
+  __shared__ float sh_u[8];
+  const int row = blockIdx.y;
+  if (row >= n_rows) return;
+  const int tid = threadIdx.x;
+  const int base = row * CompactSampleScratch::kParts * 4;
+  sh_v[tid] = part_top_v[base + tid];
+  sh_i[tid] = part_top_i[base + tid];
+  sh_v[tid + 256] = part_top_v[base + tid + 256];
+  sh_i[tid + 256] = part_top_i[base + tid + 256];
+  __syncthreads();
+
+  // In-place 512-element Bitonic Sort in LDS (256 threads, zero stack arrays!)
+  for (int k = 2; k <= 512; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      const int ix = (tid / j) * (2 * j) + (tid & (j - 1));
+      const int iy = ix ^ j;
+      const bool desc = ((ix & k) == 0);
+      const float av = sh_v[ix], bv = sh_v[iy];
+      const int ai = sh_i[ix], bi = sh_i[iy];
+      const bool a_before_b = better_cand(av, ai, bv, bi);
+      if (desc != a_before_b) {
+        sh_v[ix] = bv; sh_i[ix] = bi;
+        sh_v[iy] = av; sh_i[iy] = ai;
+      }
+      __syncthreads();
+    }
+  }
+
+  // Reduce max of 128 part_unseen values
+  float u_loc = (tid < CompactSampleScratch::kParts)
+                    ? part_unseen[row * CompactSampleScratch::kParts + tid]
+                    : -INFINITY;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) u_loc = fmaxf(u_loc, __shfl_xor(u_loc, off, 32));
+  const int wave = tid >> 5, lane = tid & 31;
+  if (lane == 0) sh_u[wave] = u_loc;
+  __syncthreads();
+  if (tid == 0) {
+    float u_max = sh_v[256];
+    for (int w = 0; w < 4; ++w) u_max = fmaxf(u_max, sh_u[w]);
+    out_rows[row].max_logit = sh_v[0];
+    out_rows[row].unseen_max = u_max;
+    out_rows[row].total_exp_sum = 0.0;
+  }
+  out_rows[row].cand_val[tid] = sh_v[tid];
+  out_rows[row].cand_id[tid] = (sh_i[tid] < V) ? sh_i[tid] : -1;
+}
+
+__global__ void __launch_bounds__(256)
+    k_compact_exact_expsum(const float* __restrict__ logits, int n_rows, int V,
+                           const double* __restrict__ d_temps,
+                           const CompactSampleSummary* __restrict__ summaries,
+                           double* __restrict__ part_dsum) {
+  __shared__ double sd[256];
+  const int part = blockIdx.x;
+  const int row = blockIdx.y;
+  if (row >= n_rows) return;
+  const double temp = d_temps[row];
+  const int tid = threadIdx.x;
+  if (!(temp > 0.0)) {
+    if (tid == 0) part_dsum[row * CompactSampleScratch::kParts + part] = 0.0;
+    return;
+  }
+  const double max_l = static_cast<double>(summaries[row].max_logit);
+  if (!isfinite(max_l)) {
+    if (tid == 0) part_dsum[row * CompactSampleScratch::kParts + part] = 0.0;
+    return;
+  }
+  const float* rp = logits + (size_t)row * V;
+  const int stride = gridDim.x * blockDim.x;
+  double acc = 0.0;
+  for (int idx = part * blockDim.x + tid; idx < V; idx += stride) {
+    const float v = rp[idx];
+    if (isfinite(v)) acc += exp((static_cast<double>(v) - max_l) / temp);
+  }
+  sd[tid] = acc;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) sd[tid] += sd[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) part_dsum[row * CompactSampleScratch::kParts + part] = sd[0];
+}
+
+__global__ void __launch_bounds__(128)
+    k_compact_finish_expsum(const double* __restrict__ part_dsum, int n_rows,
+                            CompactSampleSummary* __restrict__ out_rows) {
+  __shared__ double sd[128];
+  const int row = blockIdx.x;
+  if (row >= n_rows) return;
+  const int tid = threadIdx.x;
+  sd[tid] = part_dsum[row * CompactSampleScratch::kParts + tid];
+  __syncthreads();
+  for (int s = 64; s > 0; s >>= 1) {
+    if (tid < s) sd[tid] += sd[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) out_rows[row].total_exp_sum = sd[0];
 }
 
 // ---------------- Two-stage GPU greedy argmax (tie-break matches sampling::IsBetterCandidate) ----------------
@@ -6432,7 +6850,7 @@ void MoeDownE(hipStream_t s, int fmt, const void* w, const float* escale, const 
 }
 
 void BuildMoeCoal(hipStream_t s, const int* ids, const float* wts, int n, CoalGroup* out) {
-  k_build_moe_coal<<<1, 64, 0, s>>>(ids, wts, n, out);
+  k_build_moe_coal<<<1, 128, 0, s>>>(ids, wts, n, out);
   Chk("build_moe_coal");
 }
 
@@ -6676,12 +7094,73 @@ void MoeDownEDup(hipStream_t s, int fmt, const void* w, const float* escale, con
 
 
 
+void MoeGuCoalV2(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
+                 const float* asc, const CoalGroup* coal, float* a, int ff, float beta, float lb, int nb) {
+  const uint8_t* W = static_cast<const uint8_t*>(w);
+  const v4u* AQ = static_cast<const v4u*>(aq);
+  auto run = [&](auto fm, auto lpr, auto nit, auto bw) {
+    constexpr int FM = decltype(fm)::value, LPR = decltype(lpr)::value, NIT = decltype(nit)::value,
+                  BW = decltype(bw)::value;
+    constexpr int RPB = BW * (WS / LPR / 2) * NIT;
+    k_moe_gu_coal_v2<FM, 2304, LPR, NIT, BW>
+        <<<dim3(8 * nb, (ff + RPB - 1) / RPB), BW * WS, 0, s>>>(W, escale, AQ, asc, coal, a, ff, beta, lb, g_res);
+  };
+  if (fmt == kFmtNvfp4) {
+    switch (g_tune[1]) {
+      case 1: run(I<FMT_NVFP4>{}, I<16>{}, I<2>{}, I<4>{}); break;
+      case 2: run(I<FMT_NVFP4>{}, I<16>{}, I<1>{}, I<8>{}); break;
+      default: run(I<FMT_NVFP4>{}, I<16>{}, I<1>{}, I<4>{}); break;
+    }
+  } else {
+    run(I<FMT_Q8>{}, I<16>{}, I<1>{}, I<4>{});
+  }
+  Chk("moe_gu_coal_v2");
+}
+
+void MoeDownECoalV2(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
+                    const float* asc, const CoalGroup* coal, float* yp, int d, int nb) {
+  const uint8_t* W = static_cast<const uint8_t*>(w);
+  const v4u* AQ = static_cast<const v4u*>(aq);
+  auto run = [&](auto fm, auto lpr, auto nit, auto bw) {
+    constexpr int FM = decltype(fm)::value, LPR = decltype(lpr)::value, NIT = decltype(nit)::value,
+                  BW = decltype(bw)::value;
+    constexpr int RPB = BW * (WS / LPR) * NIT;
+    k_moe_down_e_coal_v2<FM, 1152, LPR, NIT, BW>
+        <<<dim3(8 * nb, (d + RPB - 1) / RPB), BW * WS, 0, s>>>(W, escale, AQ, asc, coal, yp, d, g_res);
+  };
+  if (fmt == kFmtNvfp4) {
+    switch (g_tune[2]) {
+      case 11: run(I<FMT_NVFP4>{}, I<16>{}, I<1>{}, I<4>{}); break;
+      case 16: run(I<FMT_NVFP4>{}, I<16>{}, I<1>{}, I<8>{}); break;
+      case 17: run(I<FMT_NVFP4>{}, I<8>{}, I<1>{}, I<8>{}); break;
+      default: run(I<FMT_NVFP4>{}, I<8>{}, I<1>{}, I<4>{}); break;
+    }
+  } else {
+    run(I<FMT_Q8>{}, I<8>{}, I<4>{}, I<4>{});
+  }
+  Chk("moe_down_e_coal_v2");
+}
+
 void ArgmaxRows(hipStream_t s, const float* logits, int n_rows, int V, float* tmp_v, int* tmp_i,
                 int* out_ids) {
   if (n_rows <= 0) return;
   k_argmax_part<<<dim3(32, n_rows), 256, 0, s>>>(logits, n_rows, V, tmp_v, tmp_i);
   k_argmax_reduce<<<n_rows, 32, 0, s>>>(tmp_v, tmp_i, out_ids);
   Chk("argmax_rows");
+}
+
+void CompactSampleRows(hipStream_t s, const float* logits, int n_rows, int V,
+                       const double* d_temps, const CompactSampleScratch& ws) {
+  if (n_rows <= 0) return;
+  k_compact_part_top4<<<dim3(CompactSampleScratch::kParts, n_rows), 256, 0, s>>>(
+      logits, n_rows, V, ws.part_top_v, ws.part_top_i, ws.part_unseen);
+  k_compact_merge_top256<<<dim3(1, n_rows), 256, 0, s>>>(
+      ws.part_top_v, ws.part_top_i, ws.part_unseen, n_rows, V, ws.d_out);
+  k_compact_exact_expsum<<<dim3(CompactSampleScratch::kParts, n_rows), 256, 0, s>>>(
+      logits, n_rows, V, d_temps, ws.d_out, ws.part_dsum);
+  k_compact_finish_expsum<<<n_rows, CompactSampleScratch::kParts, 0, s>>>(
+      ws.part_dsum, n_rows, ws.d_out);
+  Chk("compact_sample_rows");
 }
 
 static bool FastMixNqEnabled() {

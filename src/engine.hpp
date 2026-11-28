@@ -22,6 +22,7 @@
 #include "src/config.hpp"
 #include "src/dspark.hpp"
 #include "src/dflash2.hpp"
+#include "src/hip/fast.hpp"
 #include "src/weights.hpp"
 
 namespace gufo::models::inkling2 {
@@ -185,7 +186,8 @@ public:
                           std::vector<std::int32_t>& out_ids);
   void DraftDflash2Sampled(Session& s, std::int32_t anchor_tok, int n_draft, float temperature,
                            std::span<const float> sample_uniforms,
-                           std::vector<dflash2_proposal>& out_proposals);
+                           std::vector<dflash2_proposal>& out_proposals,
+                           float top_p = 1.0f, float min_p = 0.0f, float point_mass_thr = 0.72f);
   void DraftDflash2Tree(Session& s, std::int32_t anchor_tok, int beam_steps,
                         std::vector<dflash2::dflash2_beam_node>& out_pool);
 
@@ -218,6 +220,16 @@ public:
   void VerifyTreeGreedy(Session& s, std::span<const std::int32_t> tokens,
                         std::span<const int> parents, std::vector<std::int32_t>& out_argmax_ids);
 
+  void VerifySeqSampled(Session& s, std::span<const std::int32_t> tokens, double temperature,
+                        std::vector<fast::CompactSampleSummary>& out_rows);
+
+  void VerifyTreeSampled(Session& s, std::span<const std::int32_t> tokens,
+                         std::span<const int> parents, double temperature,
+                         std::vector<fast::CompactSampleSummary>& out_rows);
+
+  /// On-demand single-row fallback D2H fetch (`slot_idx` in `[0, kMaxVerify)`) from the last verify pass.
+  void FetchVerifiedLogitRow(int slot_idx, std::vector<float>& out_row);
+
   /// Commit the winning path `win_nodes` (`[0]=0`, increasing depths) after VerifyTreeGreedy.
   void CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::span<const int> win_nodes,
                                     std::int32_t last_argmax_tok);
@@ -241,7 +253,9 @@ public:
   /// When `want_logits` is true, also copies all `total_nodes * vocab_text` logits into `*out_logits`.
   void VerifyForest(std::span<const ForestSlice> slices, bool want_logits,
                     std::vector<std::int32_t>& out_argmax_ids,
-                    std::vector<float>* out_logits = nullptr);
+                    std::vector<float>* out_logits = nullptr,
+                    std::span<const double> row_temperatures = {},
+                    std::vector<fast::CompactSampleSummary>* out_compact_rows = nullptr);
 
   /// Commit all sessions in a verified forest with a single GPU stream sync.
   void CommitForest(std::span<const ForestCommit> commits);

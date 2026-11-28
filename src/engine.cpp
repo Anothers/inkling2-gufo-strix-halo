@@ -1,5 +1,11 @@
 #include "src/engine.hpp"
 
+#include <dlfcn.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <fstream>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +24,9 @@
 #include "src/hip/kernels.hpp"
 
 namespace gufo::models::inkling2 {
+namespace {
+void HardenProcessSvmMappings();
+}  // namespace
 namespace {
 
 namespace kk = hip;
@@ -324,11 +333,26 @@ struct Engine::Impl {
   float* d_win_taps[4]{};
   unsigned* d_counter;
   fs::SlotEntry* d_tbl;
+  const void* cached_slot_tbl[kMaxB]{};
+  void InvalidateSlotTblCache() noexcept {
+    for (int i = 0; i < kMaxB; ++i) cached_slot_tbl[i] = nullptr;
+  }
+  void SyncSlotTbl(int slot, const void* src_tbl, hipStream_t stream, const char* tag) {
+    if (slot >= 0 && slot < kMaxB && cached_slot_tbl[slot] == src_tbl) return;
+    Check(hipMemcpyAsync(d_tbl + slot * 48, src_tbl, 48 * sizeof(fs::SlotEntry),
+                         hipMemcpyDeviceToDevice, stream), tag);
+    if (slot >= 0 && slot < kMaxB) cached_slot_tbl[slot] = src_tbl;
+  }
   fs::CoalGroup* d_moe_coal = nullptr;
   int* d_moe_solo = nullptr;
   fs::DupGroup* d_moe_dup = nullptr;
   void *d_gu_aq = nullptr, *d_dn_aq = nullptr;
   float *d_gu_asc = nullptr, *d_dn_asc = nullptr;
+  bool moe_coal_v2 = false;
+  int moe_coal_min_nb = 8;
+  fs::CompactSampleScratch sample_ws{};
+  double* d_sample_temps = nullptr;
+  fs::CompactSampleSummary* h_compact_pinned = nullptr;
   const float* d_states[16];
   int d_ns = 0;
   // ---- M2 hook: layered prefill (spill/restore of the transient activations around a yield) ----
@@ -433,6 +457,7 @@ struct Engine::Impl {
     for (float* p : msgq)
       if (p) (void)hipFree(p);
     if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
+    if (h_compact_pinned) (void)hipHostFree(h_compact_pinned);
   }
 
   void Init(Engine* e) {
@@ -554,6 +579,9 @@ struct Engine::Impl {
     if (const char* t = std::getenv("INKLING2_DSPARK_GRAPH")) dspark_graph = std::atoi(t) != 0;
     if (const char* t = std::getenv("INKLING2_ATTN_SEQ")) attn_seq = std::atoi(t) != 0;
     if (const char* t = std::getenv("INKLING2_MOE_COAL")) moe_coal = std::atoi(t) != 0;
+    moe_coal_v2 = true;
+    if (const char* t = std::getenv("INKLING2_MOE_COAL_V2")) moe_coal_v2 = std::atoi(t) != 0;
+    if (const char* t = std::getenv("INKLING2_MOE_COAL_MIN_NB")) moe_coal_min_nb = std::max(2, std::atoi(t));
     if (const char* t = std::getenv("INKLING2_MOE_PREQ")) moe_preq = std::atoi(t) != 0;
     if (const char* t = std::getenv("INKLING2_FAST_MSG_MIX")) fast_msg_mix = std::atoi(t) != 0;
     if (const char* t = std::getenv("INKLING2_FAST_HEAD_P")) fast_head_p = std::atoi(t) != 0;
@@ -648,6 +676,19 @@ struct Engine::Impl {
     scratch_allocs.push_back(d_moe_dup);
     d_tree_meta = static_cast<fs::TreeVerifyMeta*>(AllocDevice(sizeof(fs::TreeVerifyMeta), "tree meta"));
     scratch_allocs.push_back(d_tree_meta);
+    sample_ws.part_top_v = NewBuf(B * fs::CompactSampleScratch::kParts * 4);
+    sample_ws.part_top_i = NewInts(B * fs::CompactSampleScratch::kParts * 4);
+    sample_ws.part_unseen = NewBuf(B * fs::CompactSampleScratch::kParts);
+    sample_ws.part_dsum = static_cast<double*>(AllocDevice(B * fs::CompactSampleScratch::kParts * sizeof(double), "sample dsum"));
+    scratch_allocs.push_back(sample_ws.part_dsum);
+    sample_ws.d_out = static_cast<fs::CompactSampleSummary*>(AllocDevice(B * sizeof(fs::CompactSampleSummary), "sample out"));
+    scratch_allocs.push_back(sample_ws.d_out);
+    d_sample_temps = static_cast<double*>(AllocDevice(B * sizeof(double), "sample temps"));
+    scratch_allocs.push_back(d_sample_temps);
+    if (hipHostMalloc(reinterpret_cast<void**>(&h_compact_pinned), B * sizeof(fs::CompactSampleSummary), hipHostMallocDefault) != hipSuccess) {
+      h_compact_pinned = nullptr;
+      (void)hipGetLastError();
+    }
     d_conv_in = NewBuf(B * kEmbd);
     for (int i = 0; i < 4; ++i) d_win_taps[i] = NewBuf(B * kEmbd);
     const int ff = static_cast<int>(cfg->n_ff_expert);
@@ -1598,7 +1639,16 @@ struct Engine::Impl {
                cfg->expert_weights_scale, nb, ctl_half);
     Mark("router");
     if (F.moe >= 0) {
-      if (moe_coal && down_e && nb >= 2) {
+      if (moe_coal_v2 && down_e && nb >= moe_coal_min_nb) {
+        fs::BuildMoeCoal(ds, d_ids8, d_wts8, nb * 8, d_moe_coal);
+        fs::QuantRows(ds, kEmbd, F.moe, d_h, nb, d_gu_aq, d_gu_asc);
+        fs::MoeGuCoalV2(ds, F.moe, D(L.ffn_gate_up_exps), L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                        d_gu_aq, d_gu_asc, d_moe_coal, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
+        Mark("moe_gu");
+        fs::QuantRows(ds, nff, F.moe, d_act8, nb * 8, d_dn_aq, d_dn_asc);
+        fs::MoeDownECoalV2(ds, F.moe, D(L.ffn_down_exps), L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
+                           d_dn_aq, d_dn_asc, d_moe_coal, d_moe_part, kEmbd, nb);
+      } else if (moe_coal && down_e && nb >= 2) {
         fs::BuildMoeCoal(ds, d_ids8, d_wts8, nb * 8, d_moe_coal);
         fs::MoeGuCoal(ds, F.moe, D(L.ffn_gate_up_exps), L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
                       d_h, d_moe_coal, d_act8, nff, cfg->situ_beta, cfg->situ_linear_beta, nb);
@@ -1897,8 +1947,7 @@ struct Engine::Impl {
     Check(hipStreamSynchronize(s), "pre-decode sync");
     Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds), "step");
     for (int b = 0; b < n; ++b)
-      Check(hipMemcpyAsync(d_tbl + b * 48, sess[b]->tbl_, 48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice, ds),
-            "slot table");
+      SyncSlotTbl(b, sess[b]->tbl_, ds, "slot table");
     if (use_graph) {
       const int key = ctx * 64 + (capture_taps ? 32 : 0) + n;
       auto it = graphs.find(key);
@@ -1955,8 +2004,7 @@ struct Engine::Impl {
     Check(hipStreamSynchronize(s), "pre-verify sync");
     Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds), "verify step");
     for (int b = 0; b < k; ++b)
-      Check(hipMemcpyAsync(d_tbl + b * 48, ss.tbl_, 48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice, ds),
-            "verify slot table");
+      SyncSlotTbl(b, ss.tbl_, ds, "verify slot table");
     const bool use_vgraph = use_graph && (std::getenv("INKLING2_DSPARK_NOGRAPH") == nullptr);
     if (use_vgraph) {
       const int key = ctx * 64 + (capture_taps ? 32 : 0) + k;
@@ -2040,8 +2088,7 @@ struct Engine::Impl {
     Check(hipMemcpyAsync(d_step, step, sizeof step, hipMemcpyHostToDevice, ds), "tree step");
     Check(hipMemcpyAsync(d_tree_meta, &meta, sizeof meta, hipMemcpyHostToDevice, ds), "tree meta");
     for (int b = 0; b < k; ++b)
-      Check(hipMemcpyAsync(d_tbl + b * 48, ss.tbl_, 48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice, ds),
-            "tree slot table");
+      SyncSlotTbl(b, ss.tbl_, ds, "tree slot table");
     const bool use_vgraph = use_graph && (std::getenv("INKLING2_DSPARK_NOGRAPH") == nullptr);
     if (use_vgraph) {
       const int key = -(ctx * 64 + (capture_taps ? 32 : 0) + k + 1);
@@ -2074,8 +2121,60 @@ struct Engine::Impl {
     nb = 1;
   }
 
+  void ExtractCompactSummaries(int n_rows, std::span<const double> temps,
+                               std::vector<fs::CompactSampleSummary>& out_rows) {
+    const int V = static_cast<int>(cfg->n_vocab_text);
+    double h_t[kMaxB] = {};
+    for (int i = 0; i < n_rows; ++i) {
+      h_t[i] = (static_cast<std::size_t>(i) < temps.size()) ? temps[static_cast<std::size_t>(i)] : 0.0;
+    }
+    Check(hipMemcpyAsync(d_sample_temps, h_t, static_cast<std::size_t>(n_rows) * sizeof(double),
+                         hipMemcpyHostToDevice, ds),
+          "upload sample temps");
+    fs::CompactSampleRows(ds, logits_d, n_rows, V, d_sample_temps, sample_ws);
+    out_rows.resize(static_cast<std::size_t>(n_rows));
+    fs::CompactSampleSummary* dst = h_compact_pinned ? h_compact_pinned : out_rows.data();
+    Check(hipMemcpyAsync(dst, sample_ws.d_out,
+                         static_cast<std::size_t>(n_rows) * sizeof(fs::CompactSampleSummary),
+                         hipMemcpyDeviceToHost, ds),
+          "copy compact sample summaries");
+    Check(hipStreamSynchronize(ds), "compact sample sync");
+    if (h_compact_pinned) {
+      std::memcpy(out_rows.data(), h_compact_pinned,
+                  static_cast<std::size_t>(n_rows) * sizeof(fs::CompactSampleSummary));
+    }
+  }
+
+  void VerifySeqSampled(Session& ss, std::span<const std::int32_t> tokens, double temperature,
+                        std::vector<fs::CompactSampleSummary>& out_rows) {
+    VerifySeqRun(ss, tokens);
+    const int k = static_cast<int>(tokens.size());
+    double temps[kMaxB];
+    for (int i = 0; i < k; ++i) temps[i] = temperature;
+    ExtractCompactSummaries(k, std::span<const double>(temps, static_cast<std::size_t>(k)), out_rows);
+    ProfFlush();
+    capture_taps = false;
+    seq_verify = false;
+    nb = 1;
+  }
+
+  void VerifyTreeSampled(Session& ss, std::span<const std::int32_t> tokens, std::span<const int> parents,
+                         double temperature, std::vector<fs::CompactSampleSummary>& out_rows) {
+    VerifyTreeRun(ss, tokens, parents);
+    const int k = static_cast<int>(tokens.size());
+    double temps[kMaxB];
+    for (int i = 0; i < k; ++i) temps[i] = temperature;
+    ExtractCompactSummaries(k, std::span<const double>(temps, static_cast<std::size_t>(k)), out_rows);
+    ProfFlush();
+    capture_taps = false;
+    tree_verify = false;
+    nb = 1;
+  }
+
   void VerifyForestRun(std::span<const Engine::ForestSlice> slices, bool want_logits,
-                       std::vector<std::int32_t>& out_argmax_ids, std::vector<float>* out_logits) {
+                       std::vector<std::int32_t>& out_argmax_ids, std::vector<float>* out_logits,
+                       std::span<const double> row_temperatures = {},
+                       std::vector<fs::CompactSampleSummary>* out_compact_rows = nullptr) {
     int total_m = 0;
     bool any_tap = false;
     for (const auto& sl : slices) {
@@ -2135,9 +2234,7 @@ struct Engine::Impl {
     for (const auto& sl : slices) {
       const int k_b = static_cast<int>(sl.tokens.size());
       for (int l = 0; l < k_b; ++l) {
-        Check(hipMemcpyAsync(d_tbl + (off_b + l) * 48, sl.session->tbl_, 48 * sizeof(fs::SlotEntry),
-                             hipMemcpyDeviceToDevice, ds),
-              "forest slot table");
+        SyncSlotTbl(off_b + l, sl.session->tbl_, ds, "forest slot table");
       }
       off_b += k_b;
     }
@@ -2167,6 +2264,25 @@ struct Engine::Impl {
     const bool use_pinned_logits =
         want_logits && out_logits != nullptr && h_logits_pinned != nullptr &&
         static_cast<std::size_t>(h_logits_cap) >= total_f;
+    const bool want_compact = (out_compact_rows != nullptr && !row_temperatures.empty());
+    if (want_compact) {
+      double h_t[kMaxB] = {};
+      for (int i = 0; i < total_m; ++i) {
+        h_t[i] = (static_cast<std::size_t>(i) < row_temperatures.size())
+                     ? row_temperatures[static_cast<std::size_t>(i)]
+                     : 0.0;
+      }
+      Check(hipMemcpyAsync(d_sample_temps, h_t, static_cast<std::size_t>(total_m) * sizeof(double),
+                           hipMemcpyHostToDevice, ds),
+            "forest sample temps");
+      fs::CompactSampleRows(ds, logits_d, total_m, V, d_sample_temps, sample_ws);
+      out_compact_rows->resize(static_cast<std::size_t>(total_m));
+      fs::CompactSampleSummary* cdst = h_compact_pinned ? h_compact_pinned : out_compact_rows->data();
+      Check(hipMemcpyAsync(cdst, sample_ws.d_out,
+                           static_cast<std::size_t>(total_m) * sizeof(fs::CompactSampleSummary),
+                           hipMemcpyDeviceToHost, ds),
+            "forest compact copy");
+    }
     if (want_logits && out_logits != nullptr) {
       out_logits->resize(total_f);
       float* dst = use_pinned_logits ? h_logits_pinned : out_logits->data();
@@ -2174,6 +2290,10 @@ struct Engine::Impl {
             "forest logits copy");
     }
     Check(hipStreamSynchronize(ds), "forest verify sync");
+    if (want_compact && h_compact_pinned) {
+      std::memcpy(out_compact_rows->data(), h_compact_pinned,
+                  static_cast<std::size_t>(total_m) * sizeof(fs::CompactSampleSummary));
+    }
     if (use_pinned_logits) {
       std::memcpy(out_logits->data(), h_logits_pinned, total_f * sizeof(float));
     }
@@ -2433,6 +2553,7 @@ std::unique_ptr<Engine> Engine::Create(std::shared_ptr<const core::GgufReader> r
     e->impl_->s = nullptr;
     e->impl_->dw.Upload(*e->reader_, e->weights_, &e->weight_bytes_);
     e->impl_->Init(e.get());
+    HardenProcessSvmMappings();
     return e;
   } catch (const std::exception& ex) {
     if (error) *error = ex.what();
@@ -2480,6 +2601,7 @@ bool Engine::AttachDflash2(const std::string& gguf_path, std::string* error) {
       static_cast<int>(weights_.config.n_vocab_text), max_context_, ubatch_, error);
   if (!df) return false;
   dflash2_ = std::move(df);
+  HardenProcessSvmMappings();
   if (!impl_->d_conv_snap) {
     const std::size_t snap_floats =
         kMaxVerify * 48 * static_cast<std::size_t>(kConvChannels) * 3;
@@ -2516,6 +2638,7 @@ std::unique_ptr<Session> Engine::NewSession() {
       host[i] = {s->slots_[i].k, s->slots_[i].v, s->slots_[i].conv, static_cast<int>(s->slots_[i].rows), 0};
     s->tbl_ = AllocDevice(sizeof host, "slot table");
     Check(hipMemcpy(s->tbl_, host, sizeof host, hipMemcpyHostToDevice), "slot table");
+    if (impl_) impl_->InvalidateSlotTblCache();
   }
   if (dspark_) {
     s->dspark = dspark_->NewSessionState();
@@ -2906,9 +3029,65 @@ void Engine::DraftDflash2Greedy(Session& s, std::int32_t anchor_tok, int n_draft
   Check(hipStreamSynchronize(impl_->ds), "dflash2 sync");
 }
 
+namespace {
+void HardenProcessSvmMappings() {
+  if (const char* env = std::getenv("INKLING2_SVM_GUARD"); env != nullptr && std::atoi(env) == 0) {
+    return;
+  }
+  const long page_sz = ::sysconf(_SC_PAGESIZE);
+  if (page_sz <= 0) return;
+  const std::size_t ps = static_cast<std::size_t>(page_sz);
+
+  // 1. Release cold .gguf file-backed tensor pages from process PTEs (keeps 64 KiB header safe)
+  // so Linux kswapd0 page-cache reclamation never triggers ROCm SVM mmu_notifier queue eviction!
+  std::ifstream maps("/proc/self/maps");
+  std::string line;
+  while (std::getline(maps, line)) {
+    if (line.find(".gguf") == std::string::npos) continue;
+    unsigned long start = 0, end = 0;
+    char perms[8] = {};
+    if (std::sscanf(line.c_str(), "%lx-%lx %4s", &start, &end, perms) != 3) continue;
+    if (perms[1] == 'w' || end <= start) continue;
+    const std::size_t skip = 65536;
+    const unsigned long adv_start = ((start + skip + ps - 1) / ps) * ps;
+    if (end > adv_start + ps) {
+      (void)::madvise(reinterpret_cast<void*>(adv_start), static_cast<std::size_t>(end - adv_start),
+                      MADV_DONTNEED);
+    }
+  }
+
+  // 2. Lock hot executable segments (capped at 768 MiB) into Unevictable LRU
+  static bool locked_exec = false;
+  if (!locked_exec) {
+    locked_exec = true;
+    std::size_t locked_bytes = 0;
+    constexpr std::size_t kMaxLockBytes = 768ULL * 1024 * 1024;
+    ::dl_iterate_phdr(
+        [](struct ::dl_phdr_info* info, std::size_t, void* data) -> int {
+          auto* total = static_cast<std::size_t*>(data);
+          const long p = ::sysconf(_SC_PAGESIZE);
+          const std::size_t align = static_cast<std::size_t>(p > 0 ? p : 4096);
+          for (int i = 0; i < info->dlpi_phnum; ++i) {
+            const auto& ph = info->dlpi_phdr[i];
+            if (ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0 || ph.p_memsz == 0) continue;
+            const std::uintptr_t beg = (info->dlpi_addr + ph.p_vaddr) & ~(align - 1);
+            const std::uintptr_t end =
+                (info->dlpi_addr + ph.p_vaddr + ph.p_memsz + align - 1) & ~(align - 1);
+            const std::size_t len = end - beg;
+            if (*total + len > kMaxLockBytes) continue;
+            if (::mlock(reinterpret_cast<const void*>(beg), len) == 0) *total += len;
+          }
+          return 0;
+        },
+        &locked_bytes);
+  }
+}
+}  // namespace
+
 void Engine::DraftDflash2Sampled(Session& s, std::int32_t anchor_tok, int n_draft,
                                  float temperature, std::span<const float> sample_uniforms,
-                                 std::vector<dflash2_proposal>& out_proposals) {
+                                 std::vector<dflash2_proposal>& out_proposals,
+                                 float top_p, float min_p, float point_mass_thr) {
   const std::lock_guard lock(mutex_);
   if (!dflash2_ || !s.dflash2_ready() || s.pos_ < 1)
     throw std::runtime_error("inkling2: DraftDflash2Sampled called when DFlash2 state is not ready");
@@ -2923,7 +3102,7 @@ void Engine::DraftDflash2Sampled(Session& s, std::int32_t anchor_tok, int n_draf
     dflash2_->DraftBody(impl_->ds, n_draft, true);
   };
   dflash2_->PrepareDraftCall(impl_->ds, *s.dflash2, anchor_tok, static_cast<int>(s.pos_),
-                             n_draft, temperature, sample_uniforms);
+                             n_draft, temperature, sample_uniforms, top_p, min_p, point_mass_thr);
   const bool use_dg = impl_->use_graph && impl_->dspark_graph &&
                       (std::getenv("INKLING2_DFLASH2_NOGRAPH") == nullptr);
   const int graph_key = 400 + n_draft;
@@ -3038,6 +3217,60 @@ void Engine::VerifyTreeGreedy(Session& s, std::span<const std::int32_t> tokens,
   impl_->VerifyTreeGreedy(s, tokens, parents, out_argmax_ids);
 }
 
+void Engine::VerifySeqSampled(Session& s, std::span<const std::int32_t> tokens, double temperature,
+                              std::vector<fast::CompactSampleSummary>& out_rows) {
+  const std::lock_guard lock(mutex_);
+  if (tokens.empty() || tokens.size() > kMaxVerify)
+    throw std::runtime_error("inkling2: bad VerifySeqSampled width");
+  for (const auto t : tokens)
+    if (t < 0 || static_cast<std::uint32_t>(t) >= weights_.config.n_vocab_text)
+      throw std::runtime_error("inkling2: token id out of range");
+  if (s.pos_ + tokens.size() > max_context_)
+    throw std::runtime_error("inkling2: context exhausted");
+  if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + tokens.size());
+  s.InvalidateArgmax();
+  impl_->VerifySeqSampled(s, tokens, temperature, out_rows);
+}
+
+void Engine::VerifyTreeSampled(Session& s, std::span<const std::int32_t> tokens,
+                               std::span<const int> parents, double temperature,
+                               std::vector<fast::CompactSampleSummary>& out_rows) {
+  const std::lock_guard lock(mutex_);
+  if (tokens.empty() || tokens.size() > kMaxVerify || parents.size() != tokens.size())
+    throw std::runtime_error("inkling2: bad VerifyTreeSampled width");
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= weights_.config.n_vocab_text)
+      throw std::runtime_error("inkling2: token id out of range");
+    if ((i == 0 && parents[i] != -1) || (i > 0 && (parents[i] < 0 || parents[i] >= static_cast<int>(i))))
+      throw std::runtime_error("inkling2: invalid tree parent");
+  }
+  if (s.pos_ + tokens.size() > max_context_)
+    throw std::runtime_error("inkling2: context exhausted");
+  if (s.hooks_ != nullptr) s.hooks_->BeforeWrite(s.pos_, s.pos_ + tokens.size());
+  s.InvalidateArgmax();
+  impl_->VerifyTreeSampled(s, tokens, parents, temperature, out_rows);
+}
+
+void Engine::FetchVerifiedLogitRow(int slot_idx, std::vector<float>& out_row) {
+  const std::lock_guard lock(mutex_);
+  if (slot_idx < 0 || static_cast<std::size_t>(slot_idx) >= kMaxVerify)
+    throw std::runtime_error("inkling2: FetchVerifiedLogitRow slot out of range");
+  const std::size_t V = weights_.config.n_vocab_text;
+  out_row.resize(V);
+  if (impl_->h_logits_pinned && static_cast<std::size_t>(impl_->h_logits_cap) >= V) {
+    Check(hipMemcpyAsync(impl_->h_logits_pinned, impl_->logits_d + static_cast<std::size_t>(slot_idx) * V,
+                         V * sizeof(float), hipMemcpyDeviceToHost, impl_->ds),
+          "fetch verified row pinned");
+    Check(hipStreamSynchronize(impl_->ds), "fetch verified row sync");
+    std::memcpy(out_row.data(), impl_->h_logits_pinned, V * sizeof(float));
+  } else {
+    Check(hipMemcpyAsync(out_row.data(), impl_->logits_d + static_cast<std::size_t>(slot_idx) * V,
+                         V * sizeof(float), hipMemcpyDeviceToHost, impl_->ds),
+          "fetch verified row");
+    Check(hipStreamSynchronize(impl_->ds), "fetch verified row sync");
+  }
+}
+
 void Engine::CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::span<const int> win_nodes,
                                           std::int32_t last_argmax_tok) {
   const std::lock_guard lock(mutex_);
@@ -3086,7 +3319,9 @@ void Engine::CommitTreeVerifiedFromDevice(Session& s, std::size_t pos0, std::spa
 
 void Engine::VerifyForest(std::span<const ForestSlice> slices, bool want_logits,
                           std::vector<std::int32_t>& out_argmax_ids,
-                          std::vector<float>* out_logits) {
+                          std::vector<float>* out_logits,
+                          std::span<const double> row_temperatures,
+                          std::vector<fast::CompactSampleSummary>* out_compact_rows) {
   const std::lock_guard lock(mutex_);
   if (slices.empty() || slices.size() > kMaxDecodeBatch)
     throw std::runtime_error("inkling2: bad forest slice count");
@@ -3116,7 +3351,7 @@ void Engine::VerifyForest(std::span<const ForestSlice> slices, bool want_logits,
       sl.session->hooks_->BeforeWrite(sl.session->pos_, sl.session->pos_ + sl.tokens.size());
     sl.session->InvalidateArgmax();
   }
-  impl_->VerifyForestRun(slices, want_logits, out_argmax_ids, out_logits);
+  impl_->VerifyForestRun(slices, want_logits, out_argmax_ids, out_logits, row_temperatures, out_compact_rows);
 }
 
 void Engine::CommitForest(std::span<const ForestCommit> commits) {

@@ -380,7 +380,8 @@ void Dflash2Engine::UpdateContext(hipStream_t stream, dflash2_session_state& ss,
 
 void Dflash2Engine::PrepareDraftCall(hipStream_t stream, const dflash2_session_state& ss,
                                      int anchor_tok, int anchor_pos, int n_draft,
-                                     float temperature, std::span<const float> sample_uniforms) {
+                                     float temperature, std::span<const float> sample_uniforms,
+                                     float top_p, float min_p, float point_mass_thr) {
   h_params_.anchor_pos = anchor_pos;
   h_params_.kv_cap = ss.kv_cap;
   h_params_.n_draft = n_draft;
@@ -389,6 +390,9 @@ void Dflash2Engine::PrepareDraftCall(hipStream_t stream, const dflash2_session_s
   h_params_.temperature = temperature;
   h_params_.post_softcap = w_.post_softcap;
   h_params_.tail_mult = tail_mult_;
+  h_params_.top_p = top_p;
+  h_params_.min_p = min_p;
+  h_params_.point_mass_thr = point_mass_thr;
   for (int i = 0; i < dflash2::k_layers; ++i) {
     h_params_.ctx_k[i] = ss.ctx_k[i];
     h_params_.ctx_v[i] = ss.ctx_v[i];

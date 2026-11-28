@@ -1304,34 +1304,83 @@ __global__ void __launch_bounds__(128) k_selector_chain_pick(
 
       int chosen_c = best_c;
       if (sampled) {
-        const float inv_t = 1.0f / temp;
-        float max_scaled = -INFINITY;
-        for (int c = 0; c < k_top_k; ++c) {
-          max_scaled = fmaxf(max_scaled, path_scores[c] * inv_t);
+        // Store post-softcap scores in shared_scores[0..15] and sort descending by (score, -id) in LDS (0 stack spill!)
+        float* sc_lds = shared_scores;
+        float* pr_lds = shared_scores + k_top_k;
+        for (int c = 0; c < k_top_k; ++c) sc_lds[c] = path_scores[c];
+        for (int i = 0; i < k_top_k - 1; ++i) {
+          int best_j = i;
+          for (int j = i + 1; j < k_top_k; ++j) {
+            if (sc_lds[j] > sc_lds[best_j] ||
+                (sc_lds[j] == sc_lds[best_j] && shared_ids[j] < shared_ids[best_j])) {
+              best_j = j;
+            }
+          }
+          if (best_j != i) {
+            const float ts = sc_lds[i]; sc_lds[i] = sc_lds[best_j]; sc_lds[best_j] = ts;
+            const int32_t ti = shared_ids[i]; shared_ids[i] = shared_ids[best_j]; shared_ids[best_j] = ti;
+          }
         }
-        float probs[k_top_k];
+        const float inv_t = 1.0f / temp;
+        const float max_sc = sc_lds[0];
         float sum_p = 0.0f;
         for (int c = 0; c < k_top_k; ++c) {
-          probs[c] = expf(path_scores[c] * inv_t - max_scaled);
-          sum_p += probs[c];
+          const float w = isfinite(sc_lds[c]) ? expf((sc_lds[c] - max_sc) * inv_t) : 0.0f;
+          pr_lds[c] = w;
+          sum_p += w;
         }
-        const float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : (1.0f / static_cast<float>(k_top_k));
-        for (int c = 0; c < k_top_k; ++c) probs[c] *= inv_sum;
+        if (sum_p > 0.0f) {
+          const float top_p = params->top_p;
+          const float min_p = params->min_p;
+          int keep = k_top_k;
+          if (top_p < 1.0f) {
+            const float target_cum = top_p * sum_p;
+            float cum = 0.0f;
+            keep = 1;
+            for (int c = 0; c < k_top_k; ++c) {
+              cum += pr_lds[c];
+              keep = c + 1;
+              if (cum >= target_cum) break;
+            }
+          }
+          if (min_p > 0.0f && keep > 1) {
+            const float floor_w = pr_lds[0] * min_p;
+            int mp_keep = 1;
+            while (mp_keep < keep && pr_lds[mp_keep] >= floor_w) ++mp_keep;
+            keep = mp_keep;
+          }
+          float kept_sum = 0.0f;
+          for (int c = 0; c < k_top_k; ++c) {
+            if (c >= keep) pr_lds[c] = 0.0f;
+            else kept_sum += pr_lds[c];
+          }
+          const float inv_kept = (kept_sum > 0.0f) ? (1.0f / kept_sum) : 1.0f;
+          for (int c = 0; c < keep; ++c) pr_lds[c] *= inv_kept;
+        } else {
+          pr_lds[0] = 1.0f;
+          for (int c = 1; c < k_top_k; ++c) pr_lds[c] = 0.0f;
+        }
 
-        float u = uniforms_dev[step];
-        chosen_c = k_top_k - 1;
-        for (int c = 0; c < k_top_k; ++c) {
-          u -= probs[c];
-          if (u < 0.0f) {
+        // Concentrated proposal point-mass switch (depends ONLY on draft q prior to draw -> 100% exact target p!)
+        if (params->point_mass_thr > 0.0f && pr_lds[0] >= params->point_mass_thr) {
+          pr_lds[0] = 1.0f;
+          for (int c = 1; c < k_top_k; ++c) pr_lds[c] = 0.0f;
+          chosen_c = 0;
+        } else {
+          float u = uniforms_dev[step];
+          chosen_c = 0;
+          for (int c = 0; c < k_top_k; ++c) {
+            if (pr_lds[c] <= 0.0f) continue;
             chosen_c = c;
-            break;
+            u -= pr_lds[c];
+            if (u < 0.0f) break;
           }
         }
         if (out_cand_ids_dev != nullptr && out_cand_probs_dev != nullptr) {
           const size_t c_base = static_cast<size_t>(step) * k_top_k;
           for (int c = 0; c < k_top_k; ++c) {
             out_cand_ids_dev[c_base + c] = shared_ids[c];
-            out_cand_probs_dev[c_base + c] = probs[c];
+            out_cand_probs_dev[c_base + c] = pr_lds[c];
           }
         }
       } else if (out_cand_ids_dev != nullptr && out_cand_probs_dev != nullptr) {

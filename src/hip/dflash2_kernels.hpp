@@ -92,6 +92,9 @@ struct draft_runtime_params {
   float temperature = 0.0f;
   float post_softcap = 30.0f;
   float tail_mult = 8.0f;
+  float top_p = 1.0f;
+  float min_p = 0.0f;
+  float point_mass_thr = 0.72f;
 };
 
 void cat_target_taps(hipStream_t stream, const float* const taps[4], int row_offset, int n_rows,

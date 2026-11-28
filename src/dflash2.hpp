@@ -67,7 +67,8 @@ public:
 
   void PrepareDraftCall(hipStream_t stream, const dflash2_session_state& ss, int anchor_tok,
                         int anchor_pos, int n_draft, float temperature = 0.0f,
-                        std::span<const float> sample_uniforms = {});
+                        std::span<const float> sample_uniforms = {},
+                        float top_p = 1.0f, float min_p = 0.0f, float point_mass_thr = 0.72f);
 
   /// Graph-capturable 5-layer block forward + fused Top-16 head + 7-step selector DP.
   void DraftBody(hipStream_t stream, int n_draft, bool want_candidates = false);

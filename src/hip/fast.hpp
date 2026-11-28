@@ -81,6 +81,10 @@ void MoeGuCoal(hipStream_t s, int fmt, const void* w, const float* escale, const
                const CoalGroup* coal, float* a, int ff, float beta, float lb, int nb);
 void MoeDownECoal(hipStream_t s, int fmt, const void* w, const float* escale, const float* a,
                   const CoalGroup* coal, float* yp, int d, int nb);
+void MoeGuCoalV2(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
+                 const float* asc, const CoalGroup* coal, float* a, int ff, float beta, float lb, int nb);
+void MoeDownECoalV2(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
+                    const float* asc, const CoalGroup* coal, float* yp, int d, int nb);
 
 void QuantRows(hipStream_t s, int k, int fmt, const float* x, int n_rows, void* out_aq, float* out_asc);
 void MoeGuPreq(hipStream_t s, int fmt, const void* w, const float* escale, const void* aq,
@@ -105,6 +109,27 @@ void MoeDownEDup(hipStream_t s, int fmt, const void* w, const float* escale, con
                  const float* asc, const DupGroup* dup, float* yp, int d, int nb);
 void ArgmaxRows(hipStream_t s, const float* logits, int n_rows, int V, float* tmp_v, int* tmp_i,
                 int* out_ids);
+
+struct CompactSampleSummary {
+  static constexpr int kTopK = 256;
+  float max_logit;
+  float unseen_max;
+  double total_exp_sum;
+  float cand_val[kTopK];
+  int cand_id[kTopK];
+};
+
+struct CompactSampleScratch {
+  static constexpr int kParts = 128;
+  float* part_top_v = nullptr;   // [max_rows * kParts * 4]
+  int* part_top_i = nullptr;     // [max_rows * kParts * 4]
+  float* part_unseen = nullptr;  // [max_rows * kParts]
+  double* part_dsum = nullptr;   // [max_rows * kParts]
+  CompactSampleSummary* d_out = nullptr;  // [max_rows]
+};
+
+void CompactSampleRows(hipStream_t s, const float* logits, int n_rows, int V,
+                       const double* d_temps, const CompactSampleScratch& ws);
 
 // ------------------------------------------------------------------ small fused ops
 /// out = (x conv-history) conv; block != null: blk = cur, cur = conv; else cur = cur + conv.
