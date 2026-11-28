@@ -1,58 +1,68 @@
 [English](README.md) | **简体中文**
 
-# inkling2-gufo-strix-halo (`v0.2.0`)
+# inkling2-gufo-strix-halo (`v0.5.1`)
 
 针对 **AMD Strix Halo (`gfx1151`, ROCm/HIP)** 深度优化的 [Gufo](https://github.com/gufo-org/gufo) `Inkling-2-Mini`（Thinking Machines 26B 3 次循环稀疏 MoE 模型）高性能推理扩展。
 
-本项目基于上游 [`headbouyJB/inkling2-gufo`](https://github.com/headbouyJB/inkling2-gufo)（`v0.1.2`）构建，完整保留上游 MIT 协议与多模态 / 前缀缓存 / 工具调用兼容性，并在 **`v0.2.0`** 中新增超过 **10,500 行** HIP/C++ 微架构与算法级优化，包括：
+本项目基于上游 [`headbouyJB/inkling2-gufo`](https://github.com/headbouyJB/inkling2-gufo)（`v0.1.2`）构建，完整保留上游 MIT 协议与多模态 / 前缀缓存 / 工具调用兼容性，并在 **`v0.2.0` → `v0.5.1`** 中完成官方 **`incoai/Inkling-2-Mini-DFlash2`** 全原生 C++/HIP 移植与 RDNA 3.5 微架构极限压榨（全库 147 个 HIP 核 **`0` 寄存器/栈溢出**，所有 Greedy 单流与多并发 **`100% SHA-256 Bit-Exact`**）：
 
-- **原生 DSpark GPU `W=4` 束搜索树投机解码**：支持 `dspark-Inkling-2-Mini-Q8_0.gguf`（片上 Q8→Q4 粗筛头 + Top-512 精确 Q8 重打分、HIP Graph 捕获、零状态变异树验证 `VerifyTreeGreedy`、设备端 `ArgmaxRows`、概率代价表自适应树深控制器）。
-- **零寄存器溢出 GEMV 与 4 路高并发批调度**：消除多行 GEMV `VGPR` 溢出与私有栈访问（`priv=0, vsp=0, ssp=0`），4 路并发解码生成窗吞吐达 **`94.58 tok/s`**。
-- **彻底消除长上下文预填充衰减（`32K` 突破 `2,108.8 tok/s`）**：结合 `-O3 -g0`、`BK=32 128x128` WMMA、`32 MB` MALL 复用与默认开启的受控稀疏优化（Quest 块稀疏全局注意力 `top-2048` + 无损 DSpark SWA 前缀跳过 + FP16 WMMA 控制器/路由 + 前缀 MoE `K=6` 裁剪与末 `256` token 精确保护）。
-- **无损回退开关与严格质量守门**：短文本与所有生成步维持 **`0-ULP` 比特精确一致**；`8K–32K` 大海捞针 **`15/15` 全命中**、长文摘要 **`3/3` 全通过**；设置 `INKLING2_LOSSY_PREFILL=0` 即可一键切回全链路 `0-ULP` 无损预填充。
+- **原生 `DFlash2` `W=4` 选择器束搜索树 + 32K 二元后缀直通（`v0.3.0`–`v0.5.1`）**：支持 `dflash2_inkling2_mini_q8_0.gguf`（零 LDS 双平面 `sudot4`、`Q4` Top-64 粗筛 → `Q8_0` Top-16 精排、4-Warp 向量化 `k_selector_beam_tree` ~35 µs、32K 滑窗 2-gram 无歧义零草稿快路），单流代码解码达 **`90.7–102.8 tok/s`**（较上游 `45.7 tok/s` 提速 **`2.0x–2.3x`**，较官方 Strata 提速 **`2.7x+`**）。
+- **GPU `CompactSampleRows` 精确紧凑采样 + 全链路结构化约束投机（`v0.5.0`–`v0.5.1`）**：将 `200,064 × 4B` 全词表 D2H 拷贝压缩为 `1,568 B/槽` 的 `CompactSampleSummary`（配合 `JsonConstraint` 上下界 **Sandwich Certificate** 与单行按需回退，数学 `100%` 严格无损），在单流与 `2x–3x` 并发 `DecodeBatch` 下全面打通 `json_schema` / `tool_calls` 语法预剪枝树与 `0 ms` 强制语法快进（`1x tool` **`83.9 tok/s`**，`2x tool` **`83.8 tok/s`**，`2x json_schema` **`78.8 tok/s`**，`3x` 混合约束 **`86.1 tok/s`**）。
+- **`0-ULP` 活跃 MoE 专家合并（`MoeCoalV2`）+ 联合 Roofline 森林验证（`VerifyForest`）+ 微思考硬控预算**：`nb >= 8` 宽树/多会话森林自动启用 `LPR=8` 零偏差专家合并，支持 `Block::kThinking` UTF-8 边界安全的微思考预算控制（如 `200 / 360` token），并配备启动期 `.gguf` `MADV_DONTNEED` 与 ELF `mlock` 防 KFD 队列驱逐护栏。
+- **零衰减超长上下文冷预填充（`32K–69K` 稳定 `2,010–2,109 tok/s`）**：同时提供 `INKLING2_LOSSY_PREFILL=0` 全链路 `0-ULP` 无损预填充与默认受控稀疏加速模式（`8K–32K` NIAH `15/15` 全命中）。详见 [docs/dev/v051_native_dflash2_strix_halo.md](docs/dev/v051_native_dflash2_strix_halo.md) 与 [docs/dev/v020_strix_halo_dspark_prefill.md](docs/dev/v020_strix_halo_dspark_prefill.md)。
 
 ---
 
 ## 实测性能总览（AMD Ryzen AI Max+ 395 / `gfx1151` / `UD-Q4_K_XL`）
 
-> 测试平台：128 GiB LPDDR5X-8000 UMA 内存、Gufo `v0.35.0`、`temperature=0, seed=42, enable_thinking=false, --cache-ram-bytes off`，全程 ROCm KFD 队列驱逐 `ev_delta_ms = 0`。
+> 测试平台：128 GiB LPDDR5X-8000 UMA 内存、Gufo `v0.35.0`、`dflash2_inkling2_mini_q8_0.gguf`、全程 ROCm KFD 队列驱逐 `ev_delta_ms = 0`，全部 Greedy 用例 `100% SHA-256 Bit-Exact`。
 
-### 1. 解码与多路并发对比
+### 1. 单流、结构化约束与多会话并发对比（`v0.5.1`）
 
-| 指标 | Strata SQ-20 优化版 | 上游 `inkling2 v0.1.2` (无草稿) | **`v0.2.0` (`+ DSpark`)** | 相对上游提升 |
-| --- | ---: | ---: | ---: | ---: |
-| **1x `py_lru` 代码（tok/s）** | 38.18 | 45.76 | **70.91** | **+55.0%** |
-| **1x `code_edit` 代码重构（tok/s）** | 36.81 | 45.67 | **67.97**（峰值 68.21） | **+48.8%** |
-| **1x `en_story` 英文散文（tok/s）** | 30.99 | 45.80 | **47.74** | +4.2% |
-| **1x `zh_prose` 中文散文（tok/s）** | 30.30 | 45.68 | **45.02** | 基本持平（自动退避防倒退） |
-| **1x 4 题综合均值（tok/s）** | 34.07 | 45.73 | **57.91**（`8/8` Bit-Exact） | **+26.6%** |
-| **4x 并发 Wall / 生成窗（tok/s）** | 61.22 / 62.38 | 83.94 / 89.36 | **88.28 / 94.58**（`errors=0`） | **+5.2% / +5.8%** |
+| 评测场景 | Strata 调优版 | 上游 `v0.1.2` (无草稿) | `v0.2.0` (`+ DSpark`) | **`v0.5.1` (`+ Native DFlash2`)** | 相对上游提升 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **1x `py_lru` 代码 (`temp=0`, tok/s)** | 38.18 | 45.76 | 70.91 | **90.68** | **+98.2%** |
+| **1x `code_edit` 重构 (`temp=0` / `top_p=0.95`)** | 36.81 | 45.67 | 67.97 / 49.45 | **80.40 / 90.60** | **+76.0% / +98.4%** |
+| **1x `gsm8k` 数学推理 (`temp=0`, tok/s)** | — | ~45.7 | 74.66 | **90.30** | **+97.6%** |
+| **1x `3.5K` 长代码重构 (`temp=0` / `top_p=0.95`)** | — | ~44.5 | ~68.0 | **102.80 / 99.30** | **+131.0% / +123.1%** |
+| **1x `json_schema` / 强制 `tool_call` (`temp=0`)** | — | ~45.0 | — | **78.65 / 83.93** | **+74.8% / +86.5%** |
+| **2x 并发 `json_schema` (`temp=0` / `top_p=0.95`)** | — | ~58.5 | — | **78.80 / 80.53** | **单路达 `43.7–48.3`** |
+| **2x 并发强制 `tool_call` (`temp=0`, Wall tok/s)** | — | ~57.8 | — | **83.75** | **单路达 `49.7–51.4`** |
+| **3x 混合并发 (`json_schema`+`tool`+`py`, Wall)** | — | ~68.6 | — | **86.06** | **+25.4% (`3/3` Exact)** |
+| **2x 无约束并发 (`py_lru`+`gsm8k`, Wall tok/s)** | 61.22 | 83.94 | 88.28 (4x) | **88.18 (2x) / 90.80 (4x)** | **Bit-Exact 零掉率** |
 
-### 2. 冷启动长上下文预填充对比（`1K -> 32K`, `tok/s`）
+### 2. 冷启动长上下文预填充对比（`1K -> 69K`, `tok/s`）
 
-| 上下文档位 | 实测 Token 数 | llama.cpp HIP | 上游 `v0.1.2` | `v0.2.0` 纯无损模式 (`LOSSY=0`) | **`v0.2.0` 默认模式** | 相对上游提速 |
+| 上下文档位 | 实测 Token 数 | llama.cpp HIP | 上游 `v0.1.2` | `INKLING2_LOSSY_PREFILL=0` (`0-ULP`) | **默认预填充模式** | 相对上游提速 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`1K`** | ~1,605 | ~345 | 1,272.5 | 1,744.7 | **1,862.2** | **+46.3%** |
-| **`2K`** | ~3,165 | 344.6 | 1,300.3 | 1,788.5 | **1,959.6** | **+50.7%** |
-| **`4K`** | ~6,315 | — | 1,326.1 | 1,763.4 | **1,958.8** | **+47.7%** |
-| **`8K`** | ~12,641 | — | 1,331.4 | 1,820.8 | **2,040.5** | **+53.3%** |
-| **`16K`** | ~25,272 | ~181–205 | 1,298.8 | 1,764.5 | **2,094.9** | **+61.3%** |
-| **`32K`** | ~50,475 | — | 1,222.3（41.30s） | 1,646.0（30.69s） | **2,108.8（23.94s）** | **+72.5%（零衰减）** |
-
-### 3. 长上下文质量守门（`tools/bench_niah_quality.py`）
-
-- **NIAH 大海捞针**：`8K / 16K / 32K × {10%, 30%, 50%, 70%, 90%}` 共 **`15/15` 全部精确命中**（NIAH 均值 `2038.5 / 2043.5 / 2033.8 tok/s`）。
-- **多实体精确摘要 QA**：`4K / 8K / 16K` 共 **`3/3` 全过（`6/6` 关键数值/人名关键词全命中）**。
+| **`1K` / `4K`** | ~1.6K / ~6.3K | ~345 | 1,272.5 / 1,326.1 | 1,744.7 / 1,763.4 | **1,862.2 / 1,958.8** | **+46.3% / +47.7%** |
+| **`8K` / `16K`** | ~12.6K / ~25.3K | ~181–205 | 1,331.4 / 1,298.8 | 1,820.8 / 1,897.7 | **2,040.5 / 2,094.9** | **+53.3% / +61.3%** |
+| **`32K` / `69K`** | ~50.5K / ~69.4K | — | 1,222.3 | 1,646.0 / **2,010.1** | **2,108.8** | **+72.5%（零衰减）** |
 
 ---
 
-## 模型权重准备
+## 模型权重准备（含 `DFlash2` GGUF 一键转换）
 
-需自行下载 GGUF 权重（仓库不含权重，推荐 Unsloth / ggml-org 版本）：
+需自行下载 GGUF 权重（仓库不含权重，推荐 Unsloth / ggml-org 主模型 + 官方 `incoai/Inkling-2-Mini-DFlash2` 草稿器）：
 
-- **主模型**：`Inkling-2-Mini-UD-Q4_K_XL.gguf`（`16.42 GiB`，亦兼容 `UD-IQ4_XS`、`UD-Q8_K_XL`、`Q8_0` 等格式）
-- **DSpark 投机草稿器（推荐开启）**：`dspark-Inkling-2-Mini-Q8_0.gguf`
+- **主模型**：`Inkling-2-Mini-UD-Q4_K_XL.gguf`（`16.42 GiB`）
+- **Native DFlash2 投机草稿器（强烈推荐，`v0.5.1` 主力）**：使用内置脚本将 [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) 转换为 `Q8_0` GGUF（`593.92 MiB`）：
+  ```sh
+  huggingface-cli download incoai/Inkling-2-Mini-DFlash2 --local-dir ./hf_dflash2
+  python3 tools/convert_inkling_dflash2_gguf.py --hf-dir ./hf_dflash2 --out-dir ./models --modes q8_0
+  ```
+- **DSpark 投机草稿器（兼容保留）**：`dspark-Inkling-2-Mini-Q8_0.gguf`
 - **视觉投影权重（可选，开启 `--mmproj` 多模态图片输入）**：`mmproj-Inkling-2-Mini-Q8_0.gguf`
+
+### 推荐生产启动命令（`DFlash2` + 多模态 + 3 会话并发）
+
+```sh
+gufo serve --host 127.0.0.1 --port 8081 llm \
+  --model ./models/Inkling-2-Mini-UD-Q4_K_XL.gguf \
+  --mmproj ./models/mmproj-Inkling-2-Mini-Q8_0.gguf \
+  --speculative dflash2 --dflash-model ./models/dflash2_inkling2_mini_q8_0.gguf \
+  --sessions 3 --context 524288
+```
 
 ---
 
@@ -61,9 +71,9 @@
 ### 方式一：通过 Gufo 扩展命令直接安装（需 Gufo 携带扩展 SDK）
 
 ```sh
-gufo extension install https://github.com/Anothers/inkling2-gufo-strix-halo@v0.2.0 --yes
+gufo extension install https://github.com/Anothers/inkling2-gufo-strix-halo@v0.5.1 --yes
 gufo extension list
-# 期望输出: inkling2 0.2.0 [installed, ready]
+# 期望输出: inkling2 0.5.1 [installed, ready]
 ```
 
 ### 方式二：集成至 Gufo 源码树编译（推荐开发者使用）

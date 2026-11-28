@@ -1,34 +1,49 @@
 **English** | [简体中文](README_zh.md)
 
-# inkling2 (`strix-halo` / `v0.2.0`)
+# inkling2 (`strix-halo` / `v0.5.1`)
 
 A high-performance fork of [headbouyJB/inkling2-gufo](https://github.com/headbouyJB/inkling2-gufo) for
 [Gufo](https://github.com/gufo-org/gufo), running **Inkling 2 Mini** (Thinking Machines, 26B looped MoE,
 3 loop passes) on **AMD Strix Halo (`gfx1151`, ROCm/HIP)**. It preserves upstream text generation,
 tool calls, reasoning control, vision (`--mmproj`), prefix caching, and batched serving, while adding
-native **DSpark GPU beam-tree speculative decoding**, zero-spill decode/prefill kernels, and
-decay-free **`2,109 tok/s` 32K long-context prefill**.
+full native **`incoai/Inkling-2-Mini-DFlash2`** speculative tree/forest decoding, GPU `CompactSampleRows`
+exact sampling, constrained `json_schema` / `tool_calls` tree speculation (`1x` & `2x–4x` `DecodeBatch`),
+32K 2-gram suffix fast-path, `0-ULP` coalesced MoE kernels, and **`2,010–2,109 tok/s`** long-context prefill.
 
-Status: version `0.2.0` (`Gufo v0.35.0` / extension API `0.3.20`+, tested on Ryzen AI MAX+ 395 `gfx1151`, 128 GiB UMA).
-See [docs/dev/v020_strix_halo_dspark_prefill.md](docs/dev/v020_strix_halo_dspark_prefill.md) for the `v0.2.0` engineering report and
-[docs/dev/](docs/dev/) + [lab/RESULTS.md](lab/RESULTS.md) for upstream `0.1.x` logs.
+Status: version `0.5.1` (`Gufo v0.35.0` / extension API `0.3.20`+, tested on Ryzen AI MAX+ 395 `gfx1151`, 128 GiB UMA, **0 register/stack spills across all 147 HIP kernels**, **100% `SHA-256` Bit-Exact** across all Greedy single & multi-session benchmarks).
+See [docs/dev/v051_native_dflash2_strix_halo.md](docs/dev/v051_native_dflash2_strix_halo.md) for the `v0.3.0`–`v0.5.1` Native DFlash2 engineering report,
+[docs/dev/v020_strix_halo_dspark_prefill.md](docs/dev/v020_strix_halo_dspark_prefill.md) for `v0.2.0`, and [docs/dev/](docs/dev/) + [lab/RESULTS.md](lab/RESULTS.md) for `0.1.x` logs.
 
-## Highlights in `0.2.0`
+## Highlights in `0.5.1` (Native `DFlash2`)
 
-> Measured on Ryzen AI MAX+ 395 (`gfx1151`, `UD-Q4_K_XL` + `dspark-Inkling-2-Mini-Q8_0.gguf`, `temperature=0, seed=42`, `enable_thinking=false`, `--cache-ram-bytes off`, zero tuning env vars, `ev_delta_ms = 0`):
+> Measured on Ryzen AI MAX+ 395 (`gfx1151`, `UD-Q4_K_XL` + `dflash2_inkling2_mini_q8_0.gguf`, settled ROCm KFD `ev_delta_ms = 0`, 100% `SHA-256` Bit-Exact on all Greedy runs):
 
-| Metric | Upstream `0.1.2` (no DSpark) | `v0.2.0` Lossless (`LOSSY=0`) | **`v0.2.0` Default (`+ DSpark`)** | Gain vs `0.1.2` |
+| Workload | Upstream `0.1.2` (Pure AR) | `v0.2.0` (`+ DSpark`) | **`v0.5.1` (`+ Native DFlash2`)** | Gain vs `0.1.2` |
 | --- | ---: | ---: | ---: | ---: |
-| **1x `py_lru` / `code_edit` decode (tok/s)** | 45.76 / 45.67 | 70.91 / 67.97 | **70.91 / 67.97** | **+55.0% / +48.8%** |
-| **1x 4-prompt decode mean (tok/s)** | 45.73 | 57.91 | **57.91** (`8/8` bit-exact) | **+26.6%** |
-| **4x concurrent decode wall / window (tok/s)** | 83.94 / 89.36 | 88.28 / 94.58 | **88.28 / 94.58** (`errors=0`) | **+5.2% / +5.8%** |
-| **Cold prefill `1K` / `4K` (tok/s)** | 1,272.5 / 1,326.1 | 1,744.7 / 1,763.4 | **1,862.2 / 1,958.8** | **+46.3% / +47.7%** |
-| **Cold prefill `8K` / `16K` (tok/s)** | 1,331.4 / 1,298.8 | 1,820.8 / 1,764.5 | **2,040.5 / 2,094.9** | **+53.3% / +61.3%** |
-| **Cold prefill `32K` (`~50.5K` tok, tok/s)** | 1,222.3 (`41.30s`) | 1,646.0 (`30.69s`) | **2,108.8 (`23.94s`)** | **+72.5%** |
-| **Long-context fidelity (`bench_niah_quality.py`)** | — | `15/15` NIAH, `3/3` QA | **`15/15` NIAH, `3/3` QA (`6/6` kw)** | Verified |
+| **1x `py_lru` / `gsm8k` decode (`temp=0`, tok/s)** | 45.76 / ~45.7 | 70.91 / 74.66 | **90.68 / 90.30** | **+98.2% / +97.6%** |
+| **1x `code_edit` (`temp=0` / `top_p=0.95`, tok/s)** | 45.67 / ~45.5 | 67.97 / 49.45 | **80.40 / 90.60** | **+76.0% / +99.1%** |
+| **1x `3.5K` long refactor (`temp=0` / `top_p=0.95`)** | ~44.5 | ~68.0 | **102.80 / 99.30** | **+131.0% / +123.1%** |
+| **1x `json_schema` / forced `tool_call` (`temp=0`)** | ~45.0 | — | **78.65 / 83.93** | **+74.8% / +86.5%** |
+| **2x concurrent `json_schema` (`temp=0` / `top_p=0.95`)** | ~58.5 | — | **78.80 / 80.53** (`43.7–48.3`/lane) | **+34.7% (`v0.5.1` +33.5% vs `v0.5.0`)** |
+| **2x concurrent forced `tool_call` (`temp=0`, wall)** | ~57.8 | — | **83.75** (`49.7–51.4`/lane) | **+44.9% (`2/2` bit-exact)** |
+| **3x mixed concurrent (`json_schema`+`tool`+`py`)** | ~68.6 | — | **86.06** (`33.6–41.2`/lane) | **+25.4% (`3/3` bit-exact)** |
+| **2x / 4x unconstrained concurrent decode (tok/s)** | 83.94 (4x) | 88.28 (4x) | **88.18 (2x) / 90.80 (4x)** | **Bit-Exact** |
+| **Cold prefill `32K` (`LOSSY=1` / `LOSSY=0`, tok/s)** | 1,222.3 | 2,108.8 / 1,646.0 | **2,108.8 / 2,010.1 (`69K`)** | **+72.5% (decay-free)** |
 
-- **DSpark GPU `W=4` beam-search tree (`dspark-Inkling-2-Mini-Q8_0.gguf`)**: on-chip Q4 screening head + Top-512 exact Q8 rescoring, HIP Graph capture, zero-mutation `VerifyTreeGreedy`, device `ArgmaxRows`, and probabilistic cost-table controller.
-- **Controlled lossy prefix acceleration with `0-ULP` fallback (`INKLING2_LOSSY_PREFILL=1` default)**: Quest block-sparse global attention (`top-2048` + sink/window/final-`64`-query dense guard), lossless DSpark SWA prefix skip, FP16 WMMA `Router`/`LoopController`, and prefix MoE `top_k=6` (keeping the last `256` prompt tokens and all decode tokens at `K=8`). Set `INKLING2_LOSSY_PREFILL=0` to restore full `0-ULP` prefill.
+### Quickstart with Native `DFlash2`
+
+```sh
+# 1. Convert official incoai/Inkling-2-Mini-DFlash2 safetensors to Q8_0 GGUF (593.92 MiB)
+huggingface-cli download incoai/Inkling-2-Mini-DFlash2 --local-dir ./hf_dflash2
+python3 tools/convert_inkling_dflash2_gguf.py --hf-dir ./hf_dflash2 --out-dir ./models --modes q8_0
+
+# 2. Serve with Native DFlash2 + multi-session forest verification
+gufo serve --host 127.0.0.1 --port 8081 llm \
+  --model ./models/Inkling-2-Mini-UD-Q4_K_XL.gguf \
+  --mmproj ./models/mmproj-Inkling-2-Mini-Q8_0.gguf \
+  --speculative dflash2 --dflash-model ./models/dflash2_inkling2_mini_q8_0.gguf \
+  --sessions 3 --context 524288
+```
 
 ## Supported model files
 
@@ -167,7 +182,7 @@ The evidence is six synthetic images, not a photo or OCR benchmark. Details are 
 ### Install as a module (primary route)
 
 ```sh
-gufo extension install https://github.com/Anothers/inkling2-gufo-strix-halo@v0.2.0 --yes
+gufo extension install https://github.com/Anothers/inkling2-gufo-strix-halo@v0.5.1 --yes
 gufo extension list
 ```
 
