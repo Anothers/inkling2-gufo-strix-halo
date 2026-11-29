@@ -1,0 +1,68 @@
+# Optimal DeepSeek Harness (DSH) configuration for Gufo + Inkling-2-Mini (Native DFlash2 v0.5.1)
+# Place or merge into ~/.dsh/settings.yaml and point local-llamacpp.baseURL at inkling2_openai_bridge.mjs (:8082)
+
+llm-pi-ai:
+  providers:
+    local-llamacpp:
+      displayName: Local Gufo · Inkling 2 Mini (DFlash2 v0.5.1)
+      api: openai-completions
+      # Route via inkling2_openai_bridge.mjs (:8082 -> :8081) for:
+      # 1) Default sweet-spot sampling (temperature=0.2, top_p=0.95 -> W=4 VerifyTreeSampled)
+      # 2) Recursive alphabetical tool JSON schema key sorting
+      # 3) max_tokens<=96 session title fast-path & WebP->JPEG normalization
+      baseURL: http://127.0.0.1:8082/v1
+
+      # Default to the empirically fastest & zero-syntax-error 200-token micro-thinking sweet spot (~3.5s planning)
+      reasoning: minimal
+
+      defaultContextWindow: 524288
+      defaultMaxTokens: 32768
+
+      # Calibrated per-tier thinking budgets (tokens); xhigh/max remain unbudgeted when chosen in UI
+      thinkingBudgets:
+        minimal: 200
+        low: 360
+        medium: 1200
+        high: 4096
+
+      defaultInput:
+        - text
+        - image
+
+      headers:
+        Authorization: Bearer local
+
+      compat:
+        supportsStore: false
+        supportsDeveloperRole: false
+        supportsReasoningEffort: true
+        maxTokensField: max_tokens
+        thinkingFormat: chat-template
+        chatTemplateKwargs:
+          enable_thinking:
+            $var: thinking.enabled
+          reasoning_effort:
+            $var: thinking.effort
+        thinkingTokenBudgetField: thinking_budget_tokens
+
+      models:
+        - id: inkling-2-mini
+          name: Inkling 2 Mini (512K · Vision · DFlash2 v0.5.1)
+          contextWindow: 524288
+          maxTokens: 32768
+          input:
+            - text
+            - image
+          reasoningEfforts:
+            "off": null
+            "minimal": minimal
+            "low": low
+            "medium": medium
+            "high": high
+            "xhigh": xhigh
+            "max": max
+
+agent-default-model:
+  provider: local-llamacpp
+  model: inkling-2-mini
+  reasoningEffort: minimal

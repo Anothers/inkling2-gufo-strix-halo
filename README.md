@@ -45,6 +45,13 @@ gufo serve --host 127.0.0.1 --port 8081 llm \
   --sessions 3 --context 524288
 ```
 
+### Recommended Client / Agent (`DSH`) Sampling & Gateway Bridge
+
+For coding and interactive Agent workloads, empirical sweeps show the sweet spot is **`reasoning_effort="minimal"` (`200`-token micro-thinking budget) + `temperature=0.2, top_p=0.95` + `max_tokens=32768`** (~3.6s upfront planning, hitting `W=4` `VerifyTreeSampled` + GPU `CompactSampleRows` at ~`78–91 tok/s` while eliminating `nothink` syntax/curve bugs and `medium` 60s+ stalls):
+
+- **OpenAI / DSH Gateway Bridge**: `node tools/inkling2_openai_bridge.mjs` (`:8082 -> :8081`; recursive alphabetical `tools` JSON schema key sorting for constrained grammar, `200 / 360 / 1200` tiered reasoning budgets, `temp=0.2 / top_p=0.95` defaults when omitted, `max_tokens <= 96` title helper fast-path, and optional `sharp` WebP→JPEG conversion).
+- **Ready-to-use `dsh` (`settings.yaml`) profile**: see [`docs/dsh_inkling2_settings.yaml`](docs/dsh_inkling2_settings.yaml).
+
 ## Supported model files
 
 GGUF only, two layouts:

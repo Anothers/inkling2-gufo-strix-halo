@@ -66,6 +66,15 @@ gufo serve --host 127.0.0.1 --port 8081 llm \
 
 ---
 
+### 推荐客户端 / Agent（DSH）最佳生成参数与桥接器
+
+经单文件复杂交互应用端到端实测与真机浏览器校验，推荐日常代码/Agent 场景采用 **`minimal`（200 token 微思考）+ `temperature=0.2, top_p=0.95` + `max_tokens=32768`**（3.6s 完成前置规划后命中 `W=4` `VerifyTreeSampled` 高速出码，比 0 思考盲写快 36–58s 且消除语法滑点）：
+
+- **轻量 OpenAI / DSH 兼容桥接器**：`node tools/inkling2_openai_bridge.mjs`（默认 `:8082 -> :8081`，自动完成 `tools` JSON Schema 属性字母序重排、`200 / 360 / 1200` 阶梯思考预算注入、缺省 `temp=0.2 / top_p=0.95` 注入、`max_tokens<=96` 标题请求免思考快路及可选 `sharp` WebP→JPEG 转换）。
+- **DeepSeek Harness (`dsh`) 即插即用配置模板**：见 [`docs/dsh_inkling2_settings.yaml`](docs/dsh_inkling2_settings.yaml)。
+
+---
+
 ## 安装与构建
 
 ### 方式一：通过 Gufo 扩展命令直接安装（需 Gufo 携带扩展 SDK）
